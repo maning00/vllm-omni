@@ -203,6 +203,11 @@ def make_runner(
     runner._ar_diffusion_noisy_kv_capability = None
     runner._ar_diffusion_kv_cache_spec = None
     runner._sessions = OrderedDict()
+    runner._parked_sessions = OrderedDict()
+    runner._park_backend = None
+    runner._park_staging = None
+    runner._park_generation = 0
+    runner._parked_bytes = 0
     runner._session_capacity = 0
     runner._perf_e2e_times = []
     runner._stepwise_chunk_started = {}

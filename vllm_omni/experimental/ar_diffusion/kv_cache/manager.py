@@ -101,6 +101,7 @@ def _session_required_bytes(
     scratch_reserved_bytes: int,
     superpage_reserved_bytes: int,
     history_staging_reserved_bytes: int,
+    park_staging_bytes: int,
     cross_attention_bytes_per_session: int,
     model_owned_state_bytes_per_session: int,
     managed_blocks_for: Callable[[int], int],
@@ -111,6 +112,7 @@ def _session_required_bytes(
         scratch_reserved_bytes
         + superpage_reserved_bytes
         + history_staging_reserved_bytes
+        + park_staging_bytes
         + capacity * cross_attention_bytes_per_session
         + capacity * model_owned_state_bytes_per_session
         + managed_blocks_for(capacity) * page_size_bytes
@@ -277,6 +279,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         segmented: ARDiffusionSegmentedKVSpec | None = None,
         agree_staging_allocation: Callable[[bool], bool] | None = None,
         visibility_block_size: int | None = None,
+        park_staging_bytes: int = 0,
     ) -> None:
         if not config.enable:
             raise ValueError("ARDiffusionKVCache built with a disabled ARDiffusionKVConfig")
@@ -484,6 +487,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             scratch_reserved_bytes=self.scratch_reserved_bytes,
             superpage_reserved_bytes=self.superpage_reserved_bytes,
             history_staging_reserved_bytes=self.history_staging_reserved_bytes,
+            park_staging_bytes=park_staging_bytes,
             cross_attention_bytes_per_session=self.cross_attention_bytes_per_session,
             model_owned_state_bytes_per_session=self.model_owned_state_bytes_per_session,
             managed_blocks_for=required_managed_blocks,
@@ -524,6 +528,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             - self.scratch_reserved_bytes
             - self.superpage_reserved_bytes
             - self.history_staging_reserved_bytes
+            - park_staging_bytes
             - self.cross_attention_reserved_bytes
             - self.model_owned_state_reserved_bytes
         )

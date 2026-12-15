@@ -1731,6 +1731,14 @@ class DiffusionWorker:
             del weight_transfer_engine
 
         if model_runner is not None:
+            close_session_parking = getattr(model_runner, "close_session_parking", None)
+            if close_session_parking is not None:
+                try:
+                    close_session_parking()
+                except Exception:
+                    logger.exception("Failed to close AR-Diffusion session parking during shutdown")
+                finally:
+                    del close_session_parking
             mgr = getattr(model_runner, "kv_transfer_manager", None)
             if mgr is None:
                 mgr = getattr(model_runner, "_kv_transfer_manager", None)

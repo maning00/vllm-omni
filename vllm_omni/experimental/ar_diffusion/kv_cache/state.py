@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -36,9 +36,18 @@ if TYPE_CHECKING:
         ARDiffusionKVCache,
         ARDiffusionRequestAdapter,
     )
+    from vllm_omni.experimental.ar_diffusion.kv_cache.park import ARDiffusionParkBackend
     from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV, WorldKVConfig
 
 _log = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class ParkedKVBranch:
+    completed_chunks: int
+    compacted_tokens: int
+    null_blocks: int
+    live_blocks: int
 
 
 class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContext]], KVCacheLifecycle[str]):
@@ -232,6 +241,98 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         ctx.mark_committed()
         self._paged_pending[kv_branch] = None
         self._paged_tasks.pop(kv_branch, None)
+
+    @property
+    def can_park(self) -> bool:
+        return not (self._worldkv_memories or self._segments) and all(
+            ctx is None for ctx in self._paged_pending.values()
+        )
+
+    def _history_tensors(self, prefix: str) -> Iterator[tuple[str, torch.Tensor]]:
+        for layer in range(self.num_layers):
+            yield f"{prefix}/{layer}/k", self.kv_cache.key_cache(layer)
+            yield f"{prefix}/{layer}/v", self.kv_cache.value_cache(layer)
+
+    def snapshot_history(
+        self, backend: ARDiffusionParkBackend, staging: torch.Tensor, *, prefix: str, keys: list[str]
+    ) -> dict[str, ParkedKVBranch]:
+        if not self.can_park:
+            raise RuntimeError(
+                "Cannot park AR-Diffusion KV with WorldKV, segmented history, or a pending paged forward"
+            )
+        frame = self.kv_cache.spec.chunk_size
+        branches = {}
+        stream = torch.accelerator.current_stream(staging.device) if staging.device.type != "cpu" else None
+        for name, adapter in self.adapters.items():
+            if (
+                adapter.num_prompt_tokens
+                or self._committed[name] != adapter.completed_chunks * frame
+                or adapter.num_computed_tokens < 0
+                or adapter.num_computed_tokens % frame
+            ):
+                raise RuntimeError("Cannot park AR-Diffusion KV with inconsistent or prefilled history")
+            ids = self.kv_cache.window_block_ids(adapter)
+            branches[name] = ParkedKVBranch(
+                adapter.completed_chunks,
+                adapter.compacted_tokens,
+                len(self.kv_cache.block_table(adapter)) - len(ids),
+                len(ids),
+            )
+            if ids:
+                if len(ids) > len(staging):
+                    raise RuntimeError("Parked AR-Diffusion KV exceeds its staging buffer")
+                index = torch.tensor(ids, dtype=torch.long, device=staging.device)
+                view = staging[: len(ids)]
+                for key, pool in self._history_tensors(f"{prefix}/{name}"):
+                    torch.index_select(pool, 0, index, out=view)
+                    if stream is not None:
+                        stream.synchronize()
+                    backend.put_tensor(key, view)
+                    keys.append(key)
+        return branches
+
+    def restore_history(
+        self,
+        branches: Mapping[str, ParkedKVBranch],
+        backend: ARDiffusionParkBackend,
+        staging: torch.Tensor,
+        *,
+        prefix: str,
+    ) -> None:
+        frame = self.kv_cache.spec.chunk_size
+        stream = torch.accelerator.current_stream(staging.device) if staging.device.type != "cpu" else None
+        for name, adapter in self.adapters.items():
+            saved = branches[name]
+            committed = saved.completed_chunks * frame
+            stored = committed - saved.compacted_tokens
+            if adapter.absolute_num_computed_tokens or stored < 0 or stored % frame:
+                raise RuntimeError("Cannot replay AR-Diffusion KV history into this adapter")
+            # The compacted position determines the surviving pages and holes.
+            for _ in range(stored // frame):
+                self.kv_cache.allocate_token_slots(adapter, frame)
+                self.kv_cache.commit_chunk(adapter)
+            ids = self.kv_cache.window_block_ids(adapter)
+            if (
+                adapter.num_computed_tokens != stored
+                or len(ids) != saved.live_blocks
+                or len(self.kv_cache.block_table(adapter)) - len(ids) != saved.null_blocks
+            ):
+                raise RuntimeError("Replayed AR-Diffusion KV block table does not match the parked history")
+            adapter._completed_chunks = saved.completed_chunks
+            adapter.compacted_tokens = saved.compacted_tokens
+            self._committed[name] = committed
+            if adapter.num_computed_tokens != stored:
+                raise RuntimeError("Restored AR-Diffusion KV storage position does not match the parked history")
+            if ids:
+                if len(ids) > len(staging):
+                    raise RuntimeError("Parked AR-Diffusion KV exceeds its staging buffer")
+                index = torch.tensor(ids, dtype=torch.long, device=staging.device)
+                view = staging[: len(ids)]
+                for key, pool in self._history_tensors(f"{prefix}/{name}"):
+                    backend.get_tensor(key, view)
+                    pool.index_copy_(0, index, view)
+                    if stream is not None:
+                        stream.synchronize()
 
     def snapshot_first_block(self, kv_branch: str, token_count: int) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
         """Copy a successfully committed opening block into immutable CPU storage."""

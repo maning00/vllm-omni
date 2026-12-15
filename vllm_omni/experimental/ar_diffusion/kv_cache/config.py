@@ -5,7 +5,40 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+
+@dataclass
+class UMBPParkConfig:
+    dram_bytes: int = 0
+    use_hugepages: bool = True
+    page_size: int = 2**21
+
+
+@dataclass
+class SessionParkConfig:
+    enabled: bool = False
+    backend: str = "host"
+    max_bytes: int = 0
+    umbp: UMBPParkConfig = field(default_factory=UMBPParkConfig)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.umbp, dict):
+            self.umbp = UMBPParkConfig(**self.umbp)
+        if self.enabled:
+            if self.backend not in ("host", "umbp") or self.max_bytes < 0:
+                raise ValueError("session_park requires backend host or umbp and a non-negative max_bytes")
+            if self.backend == "umbp" and min(self.max_bytes, self.umbp.dram_bytes, self.umbp.page_size) <= 0:
+                raise ValueError("UMBP session_park requires positive max_bytes, dram_bytes, and page_size")
+
+    def object_bytes(self, nbytes: int) -> int:
+        page_size = self.umbp.page_size if self.backend == "umbp" else 1
+        return -(-nbytes // page_size) * page_size
+
 
 KV_GATHER_ENV = "VLLM_OMNI_AR_DIFFUSION_KV_GATHER"
 
@@ -56,6 +89,11 @@ class ARDiffusionKVConfig:
     superpage_tokens: int = 0
     # Also capture the post-window-boundary (reset-cycle) forward during warm-up.
     warmup_capture_reset: bool = False
+    session_park: SessionParkConfig = field(default_factory=SessionParkConfig)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.session_park, dict):
+            self.session_park = SessionParkConfig(**self.session_park)
 
     @property
     def sliding_window(self) -> int | None:
@@ -63,3 +101,17 @@ class ARDiffusionKVConfig:
         if self.window_chunks is None:
             return None
         return self.window_chunks * self.chunk_size
+
+
+def resolve_ar_diffusion_kv_config(od_config: OmniDiffusionConfig) -> ARDiffusionKVConfig:
+    """Resolve optional deployment overrides and enable AR-Diffusion KV."""
+    raw = getattr(od_config, "ar_diffusion_kv_config", None)
+    if raw is None:
+        model_config = getattr(od_config, "model_config", None)
+        if isinstance(model_config, dict):
+            raw = model_config.get("ar_diffusion_kv_config")
+    if isinstance(raw, ARDiffusionKVConfig):
+        return replace(raw, enable=True)
+    if isinstance(raw, dict):
+        return ARDiffusionKVConfig(**{**raw, "enable": True})
+    return ARDiffusionKVConfig(enable=True)

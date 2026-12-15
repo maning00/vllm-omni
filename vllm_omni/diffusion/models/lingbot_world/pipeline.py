@@ -669,6 +669,10 @@ class LingBotWorldCausalDMDPipeline(
         self._first_block_kv_cpu_limit_bytes = first_block_limit if share_first_block else 0
         worldkv_value = model_config.get("worldkv")
         if worldkv_value is not None:
+            from vllm_omni.experimental.ar_diffusion.kv_cache.config import resolve_ar_diffusion_kv_config
+
+            if resolve_ar_diffusion_kv_config(od_config).session_park.enabled:
+                raise ValueError("LingBot WorldKV is incompatible with session_park")
             if not od_config.enforce_eager or reuse_last_step_kv or share_first_block:
                 raise ValueError("worldkv requires eager clean commits without first-block sharing")
             # _validate_parallel_config already rejects pipeline, ring, CFG and VAE parallelism.
@@ -993,6 +997,47 @@ class LingBotWorldCausalDMDPipeline(
     def close_ar_diffusion_session(self, session_id: str) -> None:
         self._release_condition_encoder_state(session_id)
         self._release_streaming_decode_state(session_id)
+
+    def park_ar_diffusion_session(self, session_id: str) -> tuple[_LingBotARSessionState, int] | None:
+        if self._worldkv_config is not None:
+            raise RuntimeError("Cannot park a LingBot session with WorldKV enabled")
+        state = self._ar_sessions.get(session_id)
+        if state is None or state.next_chunk_index == 0:
+            return None
+        if state.pending_encoder_cache is not None:
+            raise RuntimeError("Cannot park LingBot with an in-flight condition encoder cache")
+        nbytes = 0
+
+        def copy_to_host(tensor: torch.Tensor | None) -> torch.Tensor | None:
+            nonlocal nbytes
+            if tensor is None:
+                return None
+            nbytes += tensor.nbytes
+            return torch.empty_like(tensor, device="cpu", pin_memory=tensor.device.type != "cpu").copy_(tensor)
+
+        parked = replace(
+            state,
+            encoder_cache=[copy_to_host(t) for t in state.encoder_cache] if state.encoder_cache is not None else None,
+            condition_fixed_point=copy_to_host(state.condition_fixed_point),
+        )
+        return parked, nbytes
+
+    def restore_ar_diffusion_session(self, session_id: str, payload: object) -> None:
+        if payload is None:
+            return
+        if not isinstance(payload, _LingBotARSessionState):
+            raise TypeError("Invalid parked LingBot session state")
+        encoder_cache = payload.encoder_cache
+        condition = payload.condition_fixed_point
+        self._ar_sessions[session_id] = replace(
+            payload,
+            encoder_cache=(
+                [t.to(device=self.device) if t is not None else None for t in encoder_cache]
+                if encoder_cache is not None
+                else None
+            ),
+            condition_fixed_point=condition.to(device=self.device) if condition is not None else None,
+        )
 
     def _parse_request(self, req: DiffusionRequestBatch) -> _LingBotRequestInputs:
         if req.num_reqs != 1 or len(req.prompts) != 1:

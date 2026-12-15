@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -32,10 +33,12 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     SupportsARDiffusionRequestAdmission,
     SupportsARDiffusionWarmup,
 )
-from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
+from vllm_omni.experimental.ar_diffusion.kv_cache.config import resolve_ar_diffusion_kv_config
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVCache, NoisyKVState
-from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_blocks
+from vllm_omni.experimental.ar_diffusion.kv_cache.park import ARDiffusionParkBackend, HostParkBackend, UMBPParkBackend
+from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState, ParkedKVBranch
 from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.platforms import current_omni_platform
@@ -97,18 +100,13 @@ def paging_block_size(tokens_per_frame: int, supported: Sequence[int | MultipleO
     return finest
 
 
-def resolve_ar_diffusion_kv_config(od_config: OmniDiffusionConfig) -> ARDiffusionKVConfig:
-    """Resolve optional deployment overrides and enable AR-Diffusion KV."""
-    raw = getattr(od_config, "ar_diffusion_kv_config", None)
-    if raw is None:
-        model_config = getattr(od_config, "model_config", None)
-        if isinstance(model_config, dict):
-            raw = model_config.get("ar_diffusion_kv_config")
-    if isinstance(raw, ARDiffusionKVConfig):
-        return dataclasses.replace(raw, enable=True)
-    if isinstance(raw, dict):
-        return ARDiffusionKVConfig(**{**raw, "enable": True})
-    return ARDiffusionKVConfig(enable=True)
+@dataclass(frozen=True)
+class _ParkedSession:
+    prefix: str
+    branches: dict[str, ParkedKVBranch]
+    keys: list[str]
+    nbytes: int
+    model: object
 
 
 class ARDiffusionModelRunner(DiffusionModelRunner):
@@ -134,6 +132,11 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
         self._sessions: OrderedDict[str, ARDiffusionKVState] = OrderedDict()
+        self._parked_sessions: OrderedDict[str, _ParkedSession] = OrderedDict()
+        self._park_backend: ARDiffusionParkBackend | None = None
+        self._park_staging: torch.Tensor | None = None
+        self._park_generation = 0
+        self._parked_bytes = 0
         self._session_capacity = 0
         self._perf_e2e_times: list[float] = []
         # Wall-clock start of each request's in-flight stepwise chunk, so
@@ -258,6 +261,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         # Which pool to build. Request vs step execution is chosen by the caller.
         if isinstance(self.pipeline, SupportsARDiffusionNoisyKV):
+            if self.ar_diffusion_kv_config.session_park.enabled:
+                raise ValueError("session_park requires paged tick execution")
             self._preallocate_noisy_kv(self.pipeline, available_bytes=available_bytes)
             return
         max_num_seqs = int(getattr(self.od_config, "max_num_seqs", 1) or 1)
@@ -278,13 +283,17 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 f"ar_diffusion_kv_cache_spec() must return ARDiffusionKVCacheSpec, got {type(spec).__name__}"
             )
 
+        park = self.ar_diffusion_kv_config.session_park
+        window_chunks = self.ar_diffusion_kv_config.window_chunks or spec.window_frames
         config = dataclasses.replace(
             self.ar_diffusion_kv_config,
             chunk_size=spec.tokens_per_frame,
-            window_chunks=self.ar_diffusion_kv_config.window_chunks or spec.window_frames,
+            window_chunks=window_chunks,
             sink_chunks=self.ar_diffusion_kv_config.sink_chunks or spec.sink_frames,
             reset_at_boundary=self.ar_diffusion_kv_config.reset_at_boundary or spec.reset_at_boundary,
         )
+        if park.enabled and (spec.segmented is not None or config.superpage_tokens or config.reset_at_boundary):
+            raise ValueError("session_park is incompatible with segmented KV, superpages, or reset_at_boundary")
         self.ar_diffusion_kv_config = config
         self._ar_diffusion_capability = capability
         self._ar_diffusion_kv_cache_spec = spec
@@ -293,6 +302,28 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             memory_bytes = self._segmented_all_rank_min(memory_bytes)
         block_size = paging_block_size(spec.segmented.block_size if spec.segmented else spec.tokens_per_frame)
         visibility_block_size = block_size
+        park_staging_bytes = 0
+        if park.enabled:
+            if self.od_config.step_execution:
+                raise ValueError("session_park requires step_execution=False")
+            parallel = self.od_config.parallel_config
+            if (parallel.tensor_parallel_size, parallel.ulysses_degree, parallel.world_size) != (1, 1, 1):
+                raise ValueError("session_park requires single-rank execution (TP=1 and Ulysses=1)")
+            if not all(
+                callable(getattr(capability, hook, None))
+                for hook in ("park_ar_diffusion_session", "restore_ar_diffusion_session")
+            ):
+                raise ValueError("session_park requires pipeline park and restore hooks")
+            if park.backend == "umbp" and torch.device(self.device).type != "cuda":
+                raise ValueError("UMBP session_park requires a CUDA or ROCm GPU")
+            pages = visible_window_blocks(
+                chunk_size=config.chunk_size,
+                block_size=block_size,
+                sink_tokens=config.sink_chunks * config.chunk_size,
+                window_tokens=window_chunks * config.chunk_size,
+            )
+            park_shape = (pages, block_size, spec.num_kv_heads, spec.head_size)
+            park_staging_bytes = pages * block_size * spec.num_kv_heads * spec.head_size * self.od_config.dtype.itemsize
         if config.superpage_tokens:
             from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import _resolve_fa_version
 
@@ -331,7 +362,17 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             segmented=spec.segmented,
             agree_staging_allocation=self._agree_segmented_allocation,
             device=self.device,
+            park_staging_bytes=park_staging_bytes,
         )
+        if park.enabled:
+            staging = torch.empty(park_shape, dtype=self.od_config.dtype, device=self.device)
+            if park.backend == "umbp":
+                max_kv_bytes = 2 * spec.num_layers * len(spec.kv_branches) * park.object_bytes(staging.nbytes)
+                max_session_bytes = max_kv_bytes + spec.model_owned_state_bytes_per_session
+                self._park_backend = UMBPParkBackend(park, staging, max_session_bytes)
+            else:
+                self._park_backend = HostParkBackend()
+            self._park_staging = staging
         self._session_capacity = self.kv_cache.session_capacity
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
@@ -376,9 +417,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         reset_model: bool,
         reason: str,
         suppress_errors: bool = False,
+        unpublished_state: ARDiffusionKVState | None = None,
     ) -> None:
         """One release path for reset, close, eviction, and failed forwards."""
-        state = self._sessions.pop(session_id, None)
+        state = self._sessions.pop(session_id, unpublished_state)
         errors: list[Exception] = []
         if state is not None:
             try:
@@ -414,10 +456,14 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
 
     def reset_session(self, session_id: str) -> None:
         """Release KV and notify the pipeline to reset model-owned state."""
+        if self.ar_diffusion_kv_config.session_park.enabled:
+            self._discard_parked_session(session_id)
         self._release_session(session_id, reset_model=True, reason="reset")
 
     def close_session(self, session_id: str) -> None:
         """Release KV and notify the pipeline to drop model-owned state."""
+        if self.ar_diffusion_kv_config.session_park.enabled:
+            self._discard_parked_session(session_id)
         self._release_session(session_id, reset_model=False, reason="close")
 
     def undo_last_segment(self, session_id: str, expected_chunk_index: int) -> int | None:
@@ -427,20 +473,123 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         try:
             result = undo(session_id, expected_chunk_index, self._sessions.get(session_id))
             if result is not None:
+                if self.ar_diffusion_kv_config.session_park.enabled:
+                    self._discard_parked_session(session_id)
                 current_omni_platform.synchronize()
             return result
         except Exception:
             self._release_session(session_id, reset_model=False, reason="failed_undo", suppress_errors=True)
             raise
 
+    def _drop_parked_keys(self, keys: Sequence[str]) -> None:
+        assert self._park_backend is not None
+        try:
+            self._park_backend.drop(keys)
+        except Exception:
+            logger.exception("Failed to drop AR-Diffusion parked tensors")
+
+    def _discard_parked_session(self, session_id: str, *, record: _ParkedSession | None = None) -> None:
+        if record is None:
+            record = self._parked_sessions.pop(session_id, None)
+        if record is not None:
+            self._parked_bytes -= record.nbytes
+            self._drop_parked_keys(record.keys)
+
+    def close_session_parking(self) -> None:
+        backend = self._park_backend
+        if backend is None:
+            return
+        try:
+            for session_id in list(self._parked_sessions):
+                self._discard_parked_session(session_id)
+        finally:
+            try:
+                backend.close()
+            finally:
+                self._park_backend = None
+                self._park_staging = None
+
+    def _park_session(self, session_id: str) -> None:
+        started = time.perf_counter()
+        backend, staging = self._park_backend, self._park_staging
+        assert backend is not None and staging is not None
+        park = self.ar_diffusion_kv_config.session_park
+        state = self._sessions[session_id]
+        self._park_generation += 1
+        prefix = f"park/{session_id}/{self._park_generation}"
+        keys: list[str] = []
+        reason = "park_failed"
+        try:
+            branches = state.snapshot_history(backend, staging, prefix=prefix, keys=keys)
+            model = self.pipeline.park_ar_diffusion_session(session_id)
+            payload, model_bytes = model if model is not None else (None, 0)
+            kv_bytes = (
+                2
+                * state.num_layers
+                * sum(park.object_bytes(saved.live_blocks * staging[0].nbytes) for saved in branches.values())
+            )
+            record = _ParkedSession(prefix, branches, keys, kv_bytes + model_bytes, payload)
+            self._parked_sessions[session_id] = record
+            self._parked_bytes += record.nbytes
+            reason = "park"
+        except Exception as exc:  # noqa: BLE001 - retire the victim even if its history could not be saved
+            self._drop_parked_keys(keys)
+            logger.warning("Failed to park AR-Diffusion session %s: %s", session_id, exc)
+        finally:
+            try:
+                self._release_session(session_id, reset_model=False, reason=reason)
+            except Exception:
+                self._discard_parked_session(session_id)
+                raise
+        if reason == "park":
+            logger.info(
+                "AR-Diffusion parked session=%s bytes=%d seconds=%.3f",
+                session_id,
+                self._parked_sessions[session_id].nbytes,
+                time.perf_counter() - started,
+            )
+
+    def _restore_session(self, session_id: str, record: _ParkedSession) -> ARDiffusionKVState:
+        started = time.perf_counter()
+        backend, staging = self._park_backend, self._park_staging
+        assert backend is not None and staging is not None
+        state = self._new_session_state(session_id)
+        try:
+            state.restore_history(record.branches, backend, staging, prefix=record.prefix)
+            self.pipeline.restore_ar_diffusion_session(session_id, record.model)
+        except Exception:
+            self._release_session(
+                session_id, reset_model=False, reason="restore_failed", suppress_errors=True, unpublished_state=state
+            )
+            raise
+        logger.info(
+            "AR-Diffusion restored session=%s bytes=%d seconds=%.3f",
+            session_id,
+            record.nbytes,
+            time.perf_counter() - started,
+        )
+        return state
+
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
         state = self._sessions.get(session_id)
         if state is None:
-            while len(self._sessions) >= self._session_capacity:
-                oldest = next(iter(self._sessions))
-                self._release_session(oldest, reset_model=False, reason="lru_eviction")
-            state = self._new_session_state(session_id)
-            self._sessions[session_id] = state
+            park = self.ar_diffusion_kv_config.session_park
+            record = self._parked_sessions.pop(session_id, None) if park.enabled else None
+            try:
+                while len(self._sessions) >= self._session_capacity:
+                    oldest = next(iter(self._sessions))
+                    if park.enabled and self._sessions[oldest].can_park:
+                        self._park_session(oldest)
+                    else:
+                        self._release_session(oldest, reset_model=False, reason="lru_eviction")
+                state = self._restore_session(session_id, record) if record else self._new_session_state(session_id)
+                self._sessions[session_id] = state
+            finally:
+                if record is not None:
+                    self._discard_parked_session(session_id, record=record)
+                if park.enabled and park.max_bytes:
+                    while self._parked_bytes > park.max_bytes:
+                        self._discard_parked_session(next(iter(self._parked_sessions)))
         self._sessions.move_to_end(session_id)
         return state
 
@@ -665,6 +814,19 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         except ARDiffusionRequestRejectedError as exc:
             return DiffusionOutput.from_exception(exc)
         reset = tick.reset if tick is not None else bool(extra_args.get("reset", False))
+        if (
+            self.ar_diffusion_kv_config.session_park.enabled
+            and tick is not None
+            and not reset
+            and tick.chunk_index > 0
+            and session_id not in self._sessions
+            and session_id not in self._parked_sessions
+        ):
+            return DiffusionOutput.from_exception(
+                ARDiffusionRequestRejectedError(
+                    f"AR-Diffusion history lost for session {session_id!r}; reset and replay"
+                )
+            )
         close_session = tick.close_session if tick is not None else bool(extra_args.get("close_session", False))
         started = time.perf_counter()
         admitted = False

@@ -13,6 +13,7 @@ import torch
 
 from tests.diffusion.models.lingbot_world import test_pipeline_lingbot_world as base
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.experimental.ar_diffusion.worldkv import WorldKVConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -120,7 +121,8 @@ def test_finite_request_and_stepwise_match_native_initial_renoise_and_next_draw(
 
 
 @pytest.mark.parametrize("seed", [17, 42])
-def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed, monkeypatch):
+@pytest.mark.parametrize("park", [False, True])
+def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed, park, monkeypatch):
     monkeypatch.setattr(base.lingbot_pipeline, "_MAX_INITIAL_NOISE_BYTES", 1)
     expected_initial, expected_output, expected_state = _reference(seed, 2, finite=False)
     pipeline, transformer = _pipeline()
@@ -131,10 +133,43 @@ def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed,
             sampling = base._SamplingParams(extra_args=base._tick_extra_args(chunk_index=index), seed=seed)
             result = pipeline(base._request(sampling=sampling))
             outputs.append(result.output["payload"]["latents"])
+            if park and index == 0:
+                state = pipeline._ar_sessions["world-1"]
+                assert state.encoder_cache and state.camera_tail is not None
+                state.condition_fixed_point = torch.ones_like(transformer.calls[0]["hidden_states"][:, 16:])
+                payload, nbytes = pipeline.park_ar_diffusion_session("world-1")
+                assert nbytes == sum(t.nbytes for t in state.encoder_cache if t is not None) + (
+                    state.condition_fixed_point.nbytes
+                )
+                for copied, original in zip(payload.encoder_cache, state.encoder_cache, strict=True):
+                    if original is not None:
+                        assert copied.data_ptr() != original.data_ptr()
+                        assert torch.equal(copied, original)
+                assert payload.camera_tail is state.camera_tail
+                assert payload.generator_state is state.generator_state
+                assert torch.equal(payload.condition_fixed_point, state.condition_fixed_point)
+                pipeline.close_ar_diffusion_session("world-1")
+                pipeline.restore_ar_diffusion_session("world-1", payload)
+                restored = pipeline._ar_sessions["world-1"]
+                assert torch.equal(restored.condition_fixed_point, payload.condition_fixed_point)
+                # Let the second tick exercise the same encoder path as the reference.
+                restored.condition_fixed_point = None
     torch.testing.assert_close(torch.cat(outputs, 2), expected_output, rtol=0, atol=0)
     torch.testing.assert_close(pipeline._ar_sessions["world-1"].generator_state, expected_state, rtol=0, atol=0)
     for index, initial in enumerate(expected_initial):
         torch.testing.assert_close(transformer.calls[index * 5]["hidden_states"][:, :16], initial, rtol=0, atol=0)
+
+
+def test_worldkv_is_incompatible_with_session_park():
+    config = base._od_config()
+    config.model_config.update(worldkv={}, ar_diffusion_kv_config={"session_park": {"enabled": True}})
+    with pytest.raises(ValueError, match="WorldKV.*session_park"):
+        base._pipeline(base.lingbot_pipeline, od_config=config)
+
+    pipeline, _ = _pipeline()
+    pipeline._worldkv_config = WorldKVConfig()
+    with pytest.raises(RuntimeError, match="WorldKV enabled"):
+        pipeline.park_ar_diffusion_session("world-1")
 
 
 def test_independent_requests_own_distinct_noise_and_abort_releases_retired_batch():
