@@ -366,12 +366,15 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         )
         if park.enabled:
             staging = torch.empty(park_shape, dtype=self.od_config.dtype, device=self.device)
+            max_kv_objects = 2 * spec.num_layers * len(spec.kv_branches)
+            max_kv_bytes = max_kv_objects * park.object_bytes(staging.nbytes, host_slot_bytes=staging.nbytes)
             if park.backend == "umbp":
-                max_kv_bytes = 2 * spec.num_layers * len(spec.kv_branches) * park.object_bytes(staging.nbytes)
                 max_session_bytes = max_kv_bytes + spec.model_owned_state_bytes_per_session
                 self._park_backend = UMBPParkBackend(park, staging, max_session_bytes)
             else:
-                self._park_backend = HostParkBackend()
+                self._park_backend = HostParkBackend(
+                    staging.nbytes, park.max_bytes + max_kv_bytes, pin_memory=staging.device.type != "cpu"
+                )
             self._park_staging = staging
         self._session_capacity = self.kv_cache.session_capacity
         logger.info(
@@ -526,7 +529,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             kv_bytes = (
                 2
                 * state.num_layers
-                * sum(park.object_bytes(saved.live_blocks * staging[0].nbytes) for saved in branches.values())
+                * sum(
+                    park.object_bytes(saved.live_blocks * staging[0].nbytes, host_slot_bytes=staging.nbytes)
+                    for saved in branches.values()
+                )
             )
             record = _ParkedSession(prefix, branches, keys, kv_bytes + model_bytes, payload)
             self._parked_sessions[session_id] = record

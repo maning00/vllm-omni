@@ -30,14 +30,16 @@ class SessionParkConfig:
         if isinstance(self.umbp, dict):
             self.umbp = UMBPParkConfig(**self.umbp)
         if self.enabled:
-            if self.backend not in ("host", "umbp") or self.max_bytes < 0:
-                raise ValueError("session_park requires backend host or umbp and a non-negative max_bytes")
-            if self.backend == "umbp" and min(self.max_bytes, self.umbp.dram_bytes, self.umbp.page_size) <= 0:
-                raise ValueError("UMBP session_park requires positive max_bytes, dram_bytes, and page_size")
+            if self.backend not in ("host", "umbp") or self.max_bytes <= 0:
+                raise ValueError("session_park requires backend host or umbp and a positive max_bytes")
+            if self.backend == "umbp" and min(self.umbp.dram_bytes, self.umbp.page_size) <= 0:
+                raise ValueError("UMBP session_park requires positive dram_bytes and page_size")
 
-    def object_bytes(self, nbytes: int) -> int:
-        page_size = self.umbp.page_size if self.backend == "umbp" else 1
-        return -(-nbytes // page_size) * page_size
+    def object_bytes(self, nbytes: int, *, host_slot_bytes: int | None = None) -> int:
+        if self.backend == "host":
+            assert host_slot_bytes is not None
+            return host_slot_bytes if nbytes else 0
+        return -(-nbytes // self.umbp.page_size) * self.umbp.page_size
 
 
 KV_GATHER_ENV = "VLLM_OMNI_AR_DIFFUSION_KV_GATHER"

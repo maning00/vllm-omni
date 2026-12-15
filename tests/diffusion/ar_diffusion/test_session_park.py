@@ -46,7 +46,7 @@ class _ParkablePipeline(CapablePipeline):
         self.sessions.pop(session_id, None)
 
 
-def _runner(*, frame=BLOCK, capacity=1, enabled=True, max_bytes=0, available_bytes=1 << 20, window=None, sink=0):
+def _runner(*, frame=BLOCK, capacity=1, enabled=True, max_bytes=1 << 20, available_bytes=1 << 20, window=None, sink=0):
     spec = replace(tiny_spec(capacity=capacity), tokens_per_frame=frame)
     runner = make_runner(_ParkablePipeline(spec), preallocate=False, gpu_memory_fraction=1.0)
     runner.od_config.parallel_config = SimpleNamespace(tensor_parallel_size=1, ulysses_degree=1, world_size=1)
@@ -122,7 +122,7 @@ def test_snapshot_rejects_nonpaged_history(history):
 
     assert not state.can_park
     with pytest.raises(RuntimeError, match="Cannot park AR-Diffusion KV"):
-        state.snapshot_history(HostParkBackend(), torch.empty(0), prefix="test", keys=[])
+        state.snapshot_history(HostParkBackend(1, 1, pin_memory=False), torch.empty(0), prefix="test", keys=[])
     state.close()
 
 
@@ -154,8 +154,10 @@ def tick(monkeypatch):
 
 
 def test_restore_keeps_its_record_during_eviction_and_rejects_lost_history(tick, monkeypatch):
-    record_bytes = 6 * BLOCK * 4 + 8
+    slot_bytes = 6 * BLOCK * torch.float32.itemsize
+    record_bytes = 2 * slot_bytes + 8
     runner = _runner(max_bytes=record_bytes)
+    assert runner._park_backend._pool.shape == (4, slot_bytes)
     messages = []
     monkeypatch.setattr(
         "vllm_omni.experimental.ar_diffusion.runner.logger.info", lambda fmt, *args: messages.append(fmt % args)
@@ -164,6 +166,7 @@ def test_restore_keeps_its_record_during_eviction_and_rejects_lost_history(tick,
     assert tick(runner, "c").error is None
     assert tick(runner, "a").error is None
     assert list(runner._parked_sessions) == ["c"]
+    assert runner._parked_bytes == record_bytes
     resident = runner._sessions["a"]
     rejection = tick(runner, "lost", 1)
     assert rejection.error_status_code == 400 and "history lost" in rejection.error
@@ -205,36 +208,32 @@ def test_discard_parked_session(tick, action):
     else:
         runner.close_session_parking()
         assert runner._park_backend is runner._park_staging is None
+        assert backend._pool is None
     assert not runner._parked_sessions and runner._parked_bytes == 0
     assert not backend._tensors
 
 
-@pytest.mark.parametrize("failure", ["put", "get", "model_restore"])
+@pytest.mark.parametrize("failure", ["host_pool_full", "get", "model_restore"])
 def test_park_restore_failure_releases_all_state(tick, monkeypatch, failure):
     runner = _runner()
     kv = runner.kv_cache
     free = kv.manager.block_pool.get_num_free_blocks()
     assert tick(runner, "victim").error is None
+    if failure == "host_pool_full":
+        # The first write fits; the second must fail and return the first slot.
+        slot_bytes = runner._park_staging.nbytes
+        runner._park_backend = HostParkBackend(slot_bytes, slot_bytes, pin_memory=False)
     backend = runner._park_backend
 
     def fail(*args):
         raise RuntimeError("injected failure")
 
     with monkeypatch.context() as patch:
-        if failure == "put":
-            original_put = backend.put_tensor
-
-            def put(key, src):
-                if key.endswith("/v"):
-                    fail()
-                original_put(key, src)
-
-            patch.setattr(backend, "put_tensor", put)
         assert tick(runner, "other").error is None
         assert "victim" not in kv._cross_sessions
         assert "ar::victim::main" not in kv._adapters
         runner.close_session("other")
-        if failure != "put":
+        if failure != "host_pool_full":
             if failure == "get":
                 patch.setattr(backend, "get_tensor", fail)
             else:
@@ -248,6 +247,7 @@ def test_park_restore_failure_releases_all_state(tick, monkeypatch, failure):
                 tick(runner, "victim", 1)
     assert not runner._sessions and not runner._parked_sessions
     assert not backend._tensors and runner._parked_bytes == 0
+    assert len(backend._free_slots) == len(backend._pool)
     assert not kv._adapters and not kv._cross_sessions and not runner.pipeline.sessions
     assert kv.manager.block_pool.get_num_free_blocks() == free
     assert tick(runner, "victim", reset=True).error is None
@@ -259,6 +259,11 @@ def test_parking_disabled_uses_existing_lru(tick):
     assert list(runner._sessions) == ["new"]
     assert runner.pipeline.closes == ["old"]
     assert not runner._parked_sessions and runner._park_backend is runner._park_staging is None
+
+
+def test_enabled_host_parking_requires_positive_budget():
+    with pytest.raises(ValueError, match="positive max_bytes"):
+        SessionParkConfig(enabled=True)
 
 
 @pytest.fixture
@@ -313,13 +318,17 @@ def umbp(monkeypatch):
 @pytest.mark.parametrize("backend_name", ["host", "umbp"])
 def test_backend_roundtrip_item_validation_and_drop(backend_name, request):
     if backend_name == "host":
-        backend, staging, client = HostParkBackend(), torch.zeros(16), None
+        staging, client = torch.zeros(16), None
+        backend = HostParkBackend(staging.nbytes, staging.nbytes, pin_memory=False)
     else:
         backend, staging, client = request.getfixturevalue("umbp")
     src = staging[:8]
     expected = torch.arange(8, dtype=src.dtype)
     src.copy_(expected)
     backend.put_tensor("object", src)
+    if client is None:
+        with pytest.raises(RuntimeError, match="pool exhausted"):
+            backend.put_tensor("another", src)
     src.zero_()
     backend.get_tensor("object", src)
     assert torch.equal(src, expected)
@@ -334,6 +343,11 @@ def test_backend_roundtrip_item_validation_and_drop(backend_name, request):
     backend.drop(["object"])
     with pytest.raises(KeyError):
         backend.get_tensor("object", src)
+    if client is None:
+        backend.put_tensor("another", staging)
+        staging.zero_()
+        backend.get_tensor("another", staging)
+        assert torch.equal(staging[:8], expected)
     backend.close()
     if client is not None:
         assert client.registered == []

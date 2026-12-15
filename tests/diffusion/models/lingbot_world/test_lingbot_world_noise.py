@@ -162,7 +162,7 @@ def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed,
 
 def test_worldkv_is_incompatible_with_session_park():
     config = base._od_config()
-    config.model_config.update(worldkv={}, ar_diffusion_kv_config={"session_park": {"enabled": True}})
+    config.model_config.update(worldkv={}, ar_diffusion_kv_config={"session_park": {"enabled": True, "max_bytes": 1}})
     with pytest.raises(ValueError, match="WorldKV.*session_park"):
         base._pipeline(base.lingbot_pipeline, od_config=config)
 

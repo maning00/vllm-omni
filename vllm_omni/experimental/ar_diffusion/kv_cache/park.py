@@ -19,25 +19,44 @@ class ARDiffusionParkBackend(Protocol):
 
 
 class HostParkBackend:
-    def __init__(self) -> None:
-        self._tensors: dict[str, torch.Tensor] = {}
+    def __init__(self, slot_bytes: int, pool_bytes: int, *, pin_memory: bool) -> None:
+        num_slots = pool_bytes // slot_bytes
+        self._slot_bytes = slot_bytes
+        self._pool: torch.Tensor | None = torch.empty(
+            (num_slots, slot_bytes), dtype=torch.uint8, device="cpu", pin_memory=pin_memory
+        )
+        self._free_slots = list(range(num_slots - 1, -1, -1))
+        self._tensors: dict[str, tuple[int, torch.Tensor]] = {}
 
     def put_tensor(self, key: str, src: torch.Tensor) -> None:
-        host = torch.empty_like(src, device="cpu", pin_memory=src.device.type != "cpu")
-        self._tensors[key] = host.copy_(src)
+        if src.nbytes > self._slot_bytes:
+            raise ValueError(f"Parked tensor {key!r} exceeds the host slot size")
+        if not self._free_slots:
+            raise RuntimeError("Host session park pool exhausted")
+        assert self._pool is not None
+        slot = self._free_slots[-1]
+        host = self._pool[slot, : src.nbytes].view(src.dtype).view(src.shape)
+        host.copy_(src)
+        self._free_slots.pop()
+        self.drop((key,))
+        self._tensors[key] = (slot, host)
 
     def get_tensor(self, key: str, dst: torch.Tensor) -> None:
-        src = self._tensors[key]
+        _, src = self._tensors[key]
         if src.shape != dst.shape or src.dtype != dst.dtype:
             raise ValueError(f"Parked tensor {key!r} has incompatible shape or dtype")
         dst.copy_(src)
 
     def drop(self, keys: Sequence[str]) -> None:
         for key in keys:
-            self._tensors.pop(key, None)
+            entry = self._tensors.pop(key, None)
+            if entry is not None:
+                self._free_slots.append(entry[0])
 
     def close(self) -> None:
         self._tensors.clear()
+        self._free_slots.clear()
+        self._pool = None
 
 
 class UMBPParkBackend:
