@@ -35,6 +35,15 @@ if _RETRIEVED_REPEAT < 1:
     raise ValueError("WORLDKV_RETRIEVED_REPEAT must be at least 1")
 if _RETRIEVED_REPEAT > 1 and _TIME_REMAP_FROM is None:
     raise ValueError("WORLDKV_RETRIEVED_REPEAT > 1 requires WORLDKV_TIME_REMAP_FROM")
+_bias_from_env = os.environ.get("WORLDKV_RETRIEVED_LOGIT_BIAS")
+_RETRIEVED_LOGIT_BIAS = float(_bias_from_env) if _bias_from_env is not None else None
+if _RETRIEVED_LOGIT_BIAS is not None:
+    if _TIME_REMAP_FROM is None:
+        raise ValueError("WORLDKV_RETRIEVED_LOGIT_BIAS requires WORLDKV_TIME_REMAP_FROM")
+    if _RETRIEVED_REPEAT > 1:
+        raise ValueError("WORLDKV_RETRIEVED_LOGIT_BIAS cannot be combined with WORLDKV_RETRIEVED_REPEAT > 1")
+    if not math.isfinite(_RETRIEVED_LOGIT_BIAS):
+        raise ValueError("WORLDKV_RETRIEVED_LOGIT_BIAS must be finite")
 # "lo-hi:start,...": forwards whose start frame is in [lo, hi] retrieve exactly the banked chunk at `start`.
 _FORCE_RETRIEVE = [
     (int(frames.split("-")[0]), int(frames.split("-")[1]), int(start))
@@ -49,6 +58,53 @@ _ATTN_PROBE_LAYERS = (
     if _ATTN_PROBE
     else frozenset()
 )
+
+
+def attention_with_retrieved_bias(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    retrieved_bias: tuple[int, int, float],
+    *,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Non-causal BSND attention with a uniform logit bias on the retrieved span."""
+    start, end, bias = retrieved_bias
+    accum_dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+    if query.device.type == "cpu":
+        q = query.transpose(1, 2).to(accum_dtype)
+    elif query.device.type == "cuda":
+        from vllm_omni.diffusion.attention.backends.utils.fa import IS_AITER, flash_attn_func
+
+        if not IS_AITER or flash_attn_func is None:
+            raise RuntimeError("WorldKV retrieved logit bias requires AITER FlashAttention on GPU")
+    else:
+        raise RuntimeError("WorldKV retrieved logit bias supports CPU and ROCm AITER FlashAttention")
+
+    outputs, lses = [], []
+    for lo, hi, segment_bias in ((0, start, 0.0), (start, end, bias), (end, key.shape[1], 0.0)):
+        if lo == hi:
+            continue
+        k, v = key[:, lo:hi], value[:, lo:hi]
+        if query.device.type == "cpu":
+            logits = (q @ k.permute(0, 2, 3, 1).to(accum_dtype)) * softmax_scale
+            lse = logits.logsumexp(dim=-1)
+            out = (logits.softmax(dim=-1) @ v.transpose(1, 2).to(accum_dtype)).transpose(1, 2)
+        else:
+            out, lse = flash_attn_func(
+                query, k, v, dropout_p=0.0, softmax_scale=softmax_scale, causal=False, return_lse=True
+            )
+        outputs.append(out)
+        lses.append(lse[..., : query.shape[1]].to(accum_dtype) + segment_bias)
+
+    if not outputs:
+        return torch.zeros_like(query)
+    # Each LSE is [B, H, Sq]. Normalize across segments and align with BSND output.
+    weights = torch.stack(lses).softmax(dim=0).transpose(-1, -2).unsqueeze(-1)
+    output = outputs[0] * weights[0]
+    for out, weight in zip(outputs[1:], weights[1:]):
+        output.addcmul_(out, weight)
+    return output.to(query.dtype)
 
 
 def _rotate_retrieved_time(key: torch.Tensor, delta: int) -> torch.Tensor:
@@ -406,6 +462,8 @@ class WorldKV:
         self._retrieval_frames = 0
         self._device_retrieved: dict[int, tuple[MemoryRows, ...]] = {}
         self._assembly: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # (start token, exclusive end token, logit bias) for the last assembly in this forward.
+        self.retrieved_attention_bias: tuple[int, int, float] | None = None
         self._probe_frame = -1
         self._probe_forward = -1
         self._prefetch_stream: torch.Stream | None = None
@@ -811,6 +869,7 @@ class WorldKV:
             self._staged_bank = None
             self._pending.clear()
             self._seen.clear()
+            self.retrieved_attention_bias = None
             self._active = False
             if not success or commit:
                 self._clear_retrieval()
@@ -848,6 +907,7 @@ class WorldKV:
         counts: tuple[int, int, int, int],
         *,
         repeat: int = 1,
+        bias: float | None = None,
     ) -> None:
         assert _ATTN_PROBE
         sink, retrieved, _, current = counts
@@ -860,6 +920,8 @@ class WorldKV:
             q = query[0, indices].transpose(0, 1).float()
             logits = q @ key[0].permute(1, 2, 0).float()
             logits.mul_(query.shape[-1] ** -0.5)
+            if bias is not None:
+                logits[..., sink : sink + retrieved].add_(bias)
             weights = logits.softmax(dim=-1)
             per_head = torch.stack([part.sum(-1).mean(-1) for part in weights.split(counts, dim=-1)], dim=-1)
             relative_change = 0.0
@@ -889,6 +951,8 @@ class WorldKV:
             "relative_output_change": relative_change,
             **spatial_mass,
         }
+        if _RETRIEVED_LOGIT_BIAS is not None:
+            record["retrieved_logit_bias"] = bias if bias is not None else 0.0
         with open(_ATTN_PROBE, "a") as f:
             f.write(json.dumps(record) + "\n")
 
@@ -913,6 +977,7 @@ class WorldKV:
         previous = self.history[layer]
         current_count = key.shape[1]
         probe = layer in _ATTN_PROBE_LAYERS
+        self.retrieved_attention_bias = None
         if previous is None:
             if probe:
                 self._probe_attention(layer, query, key, value, (0, 0, 0, current_count))
@@ -920,13 +985,14 @@ class WorldKV:
         self._prefetch(key.device)
         remap = _TIME_REMAP_FROM is not None and self.next_frame >= _TIME_REMAP_FROM and bool(self._retrieved)
         repeat = _RETRIEVED_REPEAT if remap else 1
+        bias = _RETRIEVED_LOGIT_BIAS if remap else None
         remap_log = _RETRIEVAL_LOG if remap and len(self._seen) == 1 else None
         assembled = self._assembly.get(layer)
         if assembled is not None:
             assembled_key, assembled_value = assembled
             assembled_key[:, -current_count:].copy_(key)
             assembled_value[:, -current_count:].copy_(value)
-            if not (probe or remap_log):
+            if not (probe or remap_log or bias is not None):
                 return assembled
         # Canonical history is an uncompressed sink followed by a contiguous
         # recent suffix. Its boundaries are known on the host, even for short
@@ -981,11 +1047,13 @@ class WorldKV:
             }
             with open(remap_log, "a") as f:
                 f.write(json.dumps(record) + "\n")
-        if probe:
+        if probe or bias is not None:
             retrieved_count = assembled[0].shape[1] - sink_count - tail_count - current_count
-            self._probe_attention(
-                layer, query, *assembled, (sink_count, retrieved_count, tail_count, current_count), repeat=repeat
-            )
+            if bias is not None:
+                self.retrieved_attention_bias = (sink_count, sink_count + retrieved_count, bias)
+            if probe:
+                counts = (sink_count, retrieved_count, tail_count, current_count)
+                self._probe_attention(layer, query, *assembled, counts, repeat=repeat, bias=bias)
         return assembled
 
     def close(self) -> None:

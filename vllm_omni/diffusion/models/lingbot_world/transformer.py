@@ -382,7 +382,15 @@ class LingBotSelfAttention(nn.Module):
         if worldkv_layer is not None:
             memory, layer = worldkv_layer
             visible_key, visible_value = memory.assemble(layer, query, key, value)
-            output = self.attn(query, visible_key, visible_value)
+            retrieved_bias = memory.retrieved_attention_bias
+            if retrieved_bias is None:
+                output = self.attn(query, visible_key, visible_value)
+            else:
+                from vllm_omni.experimental.ar_diffusion.worldkv import attention_with_retrieved_bias
+
+                output = attention_with_retrieved_bias(
+                    query, visible_key, visible_value, retrieved_bias, softmax_scale=self.attn.softmax_scale
+                )
         elif isinstance(cache, ARDiffusionPagedLayerInputs):
             if query.shape[0] != 1:
                 raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
