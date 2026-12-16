@@ -30,7 +30,15 @@ _RETRIEVAL_LOG = os.environ.get("WORLDKV_RETRIEVAL_LOG")
 _remap_from_env = os.environ.get("WORLDKV_TIME_REMAP_FROM")
 _TIME_REMAP_FROM = int(_remap_from_env) if _remap_from_env is not None else None
 _TIME_REMAP_ZERO = os.environ.get("WORLDKV_TIME_REMAP_ZERO") == "1"
+_RETRIEVED_REPEAT = int(os.environ.get("WORLDKV_RETRIEVED_REPEAT", "1"))
+if _RETRIEVED_REPEAT < 1:
+    raise ValueError("WORLDKV_RETRIEVED_REPEAT must be at least 1")
+if _RETRIEVED_REPEAT > 1 and _TIME_REMAP_FROM is None:
+    raise ValueError("WORLDKV_RETRIEVED_REPEAT > 1 requires WORLDKV_TIME_REMAP_FROM")
 _ATTN_PROBE = os.environ.get("WORLDKV_ATTN_PROBE")
+_ATTN_PROBE_GRID = (
+    tuple(map(int, os.environ.get("WORLDKV_ATTN_PROBE_GRID", "30x52").split("x"))) if _ATTN_PROBE else (30, 52)
+)
 _ATTN_PROBE_LAYERS = (
     frozenset(int(layer) for layer in os.environ.get("WORLDKV_ATTN_PROBE_LAYERS", "0,10,20,30,39").split(","))
     if _ATTN_PROBE
@@ -51,6 +59,33 @@ def _rotate_retrieved_time(key: torch.Tensor, delta: int) -> torch.Tensor:
     rotated = torch.view_as_real(torch.view_as_complex(pairs) * phase).flatten(-2).to(key.dtype)
     # Exercise the rotation at zero while preserving signed zeros and NaN payloads.
     return torch.cat((temporal if delta == 0 else rotated, key[..., temporal_dim:]), dim=-1)
+
+
+def _retrieved_spatial_mass(
+    logits: torch.Tensor, query_indices: torch.Tensor, height: int, width: int
+) -> dict[str, dict[int, float]]:
+    tokens_per_frame = height * width
+    # Normalize within one copy of retrieval, then sum across frames and average over heads.
+    mass = logits.softmax(dim=-1).mean(dim=0).unflatten(-1, (-1, tokens_per_frame)).sum(dim=-2)
+    query_positions = query_indices[:, None] % tokens_per_frame
+    positions = torch.arange(tokens_per_frame, device=logits.device)
+    dy = (positions // width - query_positions // width).abs()
+    x, qx = positions % width, query_positions % width
+    dx = (x - qx).abs()
+    # Translate the clipped window on the circular x axis to preserve its area.
+    control_dx = ((x - width // 2) % width - qx).abs()
+    radii = (0, 1, 2, 4, 8)
+    stats = []
+    for radius in radii:
+        window = (dy <= radius) & (dx <= radius)
+        control = (dy <= radius) & (control_dx <= radius)
+        corr_mass = (mass * window).sum(-1).mean()
+        control_mass = (mass * control).sum(-1).mean()
+        stats.append(torch.stack((corr_mass, control_mass, window.float().mean())))
+    return {
+        name: dict(zip(radii, values))
+        for name, values in zip(("corr_mass", "control_mass", "uniform_fraction"), torch.stack(stats, dim=1).tolist())
+    }
 
 
 def _yaw_deg(pose: torch.Tensor) -> float:
@@ -346,6 +381,11 @@ class WorldKV:
             raise ValueError("Invalid WorldKV geometry")
         if _TIME_REMAP_FROM is not None and config.world_keep_ratio != 1.0:
             raise ValueError("WORLDKV_TIME_REMAP_FROM requires world_keep_ratio=1.0 (uncompressed frame rows)")
+        if _ATTN_PROBE:
+            height, width = _ATTN_PROBE_GRID
+            assert height > 0 and width > 0 and height * width == tokens_per_frame, (
+                "WORLDKV_ATTN_PROBE_GRID must match tokens_per_frame"
+            )
         self.config = config
         self.num_layers = num_layers
         self.tokens_per_frame = tokens_per_frame
@@ -790,11 +830,15 @@ class WorldKV:
         key: torch.Tensor,
         value: torch.Tensor,
         counts: tuple[int, int, int, int],
+        *,
+        repeat: int = 1,
     ) -> None:
         assert _ATTN_PROBE
         sink, retrieved, _, current = counts
+        logical_retrieved = retrieved // repeat
         samples = min(64, current)
         indices = torch.arange(samples, device=query.device) * (current - 1) // max(1, samples - 1)
+        spatial_mass = {}
         with torch.autocast(query.device.type, enabled=False):
             # Full, non-causal attention for the selected current queries.
             q = query[0, indices].transpose(0, 1).float()
@@ -807,6 +851,11 @@ class WorldKV:
                 v = value[0].transpose(0, 1).float()
                 full = weights @ v
                 del weights
+                # Compressed bank rows lack frame-local grid positions.
+                if self.config.world_keep_ratio == 1.0:
+                    spatial_mass = _retrieved_spatial_mass(
+                        logits[..., sink : sink + logical_retrieved], indices, *_ATTN_PROBE_GRID
+                    )
                 # Mask scratch logits and recompute softmax for stable renormalization.
                 logits[..., sink : sink + retrieved] = -math.inf
                 without = logits.softmax(dim=-1) @ v
@@ -818,9 +867,11 @@ class WorldKV:
             "forward_index": self._probe_forward,
             "commit": self._commit,
             "tokens": dict(zip(segments, counts)),
+            "logical_retrieved_tokens": logical_retrieved,
             "mean_mass": dict(zip(segments, per_head.mean(0).tolist())),
             "max_head_retrieved_mass": per_head[:, 1].max().item(),
             "relative_output_change": relative_change,
+            **spatial_mass,
         }
         with open(_ATTN_PROBE, "a") as f:
             f.write(json.dumps(record) + "\n")
@@ -852,6 +903,7 @@ class WorldKV:
             return key, value
         self._prefetch(key.device)
         remap = _TIME_REMAP_FROM is not None and self.next_frame >= _TIME_REMAP_FROM and bool(self._retrieved)
+        repeat = _RETRIEVED_REPEAT if remap else 1
         remap_log = _RETRIEVAL_LOG if remap and len(self._seen) == 1 else None
         assembled = self._assembly.get(layer)
         if assembled is not None:
@@ -891,6 +943,10 @@ class WorldKV:
             for index, retrieved in enumerate(self._retrieved_rows(layer, key.device)):
                 keys.append(_rotate_retrieved_time(retrieved.key, remaps[index][2]) if remaps else retrieved.key)
                 values.append(retrieved.value)
+            if repeat > 1:
+                # Repeat tensor references for the whole retrieved segment before concatenation.
+                keys[1:] *= repeat
+                values[1:] *= repeat
             if tail_count:
                 keys.append(previous.key[:, -tail_count:])
                 values.append(previous.value[:, -tail_count:])
@@ -900,12 +956,20 @@ class WorldKV:
             if self.config.reuse_attention_kv:
                 self._assembly[layer] = assembled
         if remap_log:
-            record = {"kind": "remap", "next_frame": self.next_frame, "chunks": remaps, "zero": _TIME_REMAP_ZERO}
+            record = {
+                "kind": "remap",
+                "next_frame": self.next_frame,
+                "chunks": remaps,
+                "zero": _TIME_REMAP_ZERO,
+                "repeat": repeat,
+            }
             with open(remap_log, "a") as f:
                 f.write(json.dumps(record) + "\n")
         if probe:
             retrieved_count = assembled[0].shape[1] - sink_count - tail_count - current_count
-            self._probe_attention(layer, query, *assembled, (sink_count, retrieved_count, tail_count, current_count))
+            self._probe_attention(
+                layer, query, *assembled, (sink_count, retrieved_count, tail_count, current_count), repeat=repeat
+            )
         return assembled
 
     def close(self) -> None:
