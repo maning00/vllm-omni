@@ -153,3 +153,23 @@ def test_retrieved_spatial_mass_at_matching_positions():
     assert stats["control_mass"][0] == 0
     assert stats["uniform_fraction"][0] == 1 / tokens
     assert stats["uniform_fraction"][1] == 0.625
+
+
+def test_forced_retrieval_overrides_pose_ranking(monkeypatch):
+    monkeypatch.setattr(worldkv, "_FORCE_RETRIEVE", [(8, 8, 0)])
+    memory = worldkv.WorldKV(
+        worldkv.WorldKVConfig(window_frames=6, retrieval_frames=2, bank_bytes=1 << 20), num_layers=2, tokens_per_frame=2
+    )
+    for start in range(0, 8, 2):
+        append(memory, start)
+    memory.set_pose(pose(2))
+    with memory.forward(8, 2, commit=False):
+        assert [chunk.start for chunk in memory._retrieved] == [0]
+        for layer in range(memory.num_layers):
+            memory.assemble(layer, raw(8), raw(8), raw(8))
+    memory.set_pose(pose(4))  # a new pose clears the cached retrieval
+    monkeypatch.setattr(worldkv, "_FORCE_RETRIEVE", [(8, 8, 6)])
+    with pytest.raises(ValueError, match="not a candidate"):
+        with memory.forward(8, 2, commit=False):
+            pass
+    memory.close()

@@ -35,6 +35,11 @@ if _RETRIEVED_REPEAT < 1:
     raise ValueError("WORLDKV_RETRIEVED_REPEAT must be at least 1")
 if _RETRIEVED_REPEAT > 1 and _TIME_REMAP_FROM is None:
     raise ValueError("WORLDKV_RETRIEVED_REPEAT > 1 requires WORLDKV_TIME_REMAP_FROM")
+# "lo-hi:start,...": forwards whose start frame is in [lo, hi] retrieve exactly the banked chunk at `start`.
+_FORCE_RETRIEVE = [
+    (int(frames.split("-")[0]), int(frames.split("-")[1]), int(start))
+    for frames, start in (item.split(":") for item in os.environ.get("WORLDKV_FORCE_RETRIEVE", "").split(",") if item)
+]
 _ATTN_PROBE = os.environ.get("WORLDKV_ATTN_PROBE")
 _ATTN_PROBE_GRID = (
     tuple(map(int, os.environ.get("WORLDKV_ATTN_PROBE_GRID", "30x52").split("x"))) if _ATTN_PROBE else (30, 52)
@@ -92,7 +97,9 @@ def _yaw_deg(pose: torch.Tensor) -> float:
     return round(math.degrees(math.atan2(float(pose[0, 2]), float(pose[2, 2]))), 2)
 
 
-def _log_retrieval(memory: WorldKV, recent_start: int, candidates: list, distances, ranked: list, selected) -> None:
+def _log_retrieval(
+    memory: WorldKV, recent_start: int, candidates: list, distances, ranked: list, selected, forced: int | None = None
+) -> None:
     if not _RETRIEVAL_LOG:
         return
     record = {
@@ -106,6 +113,8 @@ def _log_retrieval(memory: WorldKV, recent_start: int, candidates: list, distanc
         "top": [[candidates[i].start, round(float(distances[i]), 4), _yaw_deg(candidates[i].pose)] for i in ranked[:6]],
         "selected": [chunk.start for chunk in selected],
     }
+    if forced is not None:
+        record["forced"] = forced
     with open(_RETRIEVAL_LOG, "a") as f:
         f.write(json.dumps(record) + "\n")
 
@@ -533,6 +542,13 @@ class WorldKV:
             return ()
         distances = camera_distances(self.pose, torch.stack([chunk.pose for chunk in candidates]))
         ranked = torch.argsort(distances, stable=True).tolist()
+        forced = next((start for lo, hi, start in _FORCE_RETRIEVE if lo <= self.next_frame <= hi), None)
+        if forced is not None:
+            chosen = tuple(chunk for chunk in candidates if chunk.start == forced)
+            if not chosen:
+                raise ValueError(f"WORLDKV_FORCE_RETRIEVE start {forced} is not a candidate at frame {self.next_frame}")
+            _log_retrieval(self, recent_start, candidates, distances, ranked, chosen, forced)
+            return chosen
         budget = self.config.retrieval_frames * self.tokens_per_frame
         selected = []
         for index in ranked:
