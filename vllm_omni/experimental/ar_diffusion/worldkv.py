@@ -3,8 +3,8 @@
 """WorldKV pose retrieval and compressed KV history for eager LingBot inference.
 
 WorldKV pose retrieval and bank compression are independent opt-in policies.
-Stored and retrieved keys retain their original RoPE positions; native sink
-retention is preserved without Deep Forcing rebasing or query-based selection.
+Stored keys retain their original RoPE positions. Retrieval keeps those
+positions by default, and native sink retention is preserved.
 """
 
 from __future__ import annotations
@@ -25,8 +25,32 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Experiment instrumentation (evidence 05): one JSON line per retrieval when set.
+# Experiment switches (evidence 05).
 _RETRIEVAL_LOG = os.environ.get("WORLDKV_RETRIEVAL_LOG")
+_remap_from_env = os.environ.get("WORLDKV_TIME_REMAP_FROM")
+_TIME_REMAP_FROM = int(_remap_from_env) if _remap_from_env is not None else None
+_TIME_REMAP_ZERO = os.environ.get("WORLDKV_TIME_REMAP_ZERO") == "1"
+_ATTN_PROBE = os.environ.get("WORLDKV_ATTN_PROBE")
+_ATTN_PROBE_LAYERS = (
+    frozenset(int(layer) for layer in os.environ.get("WORLDKV_ATTN_PROBE_LAYERS", "0,10,20,30,39").split(","))
+    if _ATTN_PROBE
+    else frozenset()
+)
+
+
+def _rotate_retrieved_time(key: torch.Tensor, delta: int) -> torch.Tensor:
+    from vllm_omni.diffusion.models.lingbot_world.transformer import _rope_axis
+
+    head_dim = key.shape[-1]
+    temporal_dim = head_dim - 4 * (head_dim // 6)
+    cosine, sine = _rope_axis(1, temporal_dim, start=delta)
+    # LingBot concatenates temporal, height and width tables in that order.
+    temporal = key[..., :temporal_dim]
+    pairs = temporal.double().unflatten(-1, (-1, 2)).contiguous()
+    phase = torch.complex(cosine, sine).to(key.device)
+    rotated = torch.view_as_real(torch.view_as_complex(pairs) * phase).flatten(-2).to(key.dtype)
+    # Exercise the rotation at zero while preserving signed zeros and NaN payloads.
+    return torch.cat((temporal if delta == 0 else rotated, key[..., temporal_dim:]), dim=-1)
 
 
 def _yaw_deg(pose: torch.Tensor) -> float:
@@ -320,6 +344,8 @@ class WorldKV:
     def __init__(self, config: WorldKVConfig, *, num_layers: int, tokens_per_frame: int):
         if num_layers <= 0 or tokens_per_frame <= 0:
             raise ValueError("Invalid WorldKV geometry")
+        if _TIME_REMAP_FROM is not None and config.world_keep_ratio != 1.0:
+            raise ValueError("WORLDKV_TIME_REMAP_FROM requires world_keep_ratio=1.0 (uncompressed frame rows)")
         self.config = config
         self.num_layers = num_layers
         self.tokens_per_frame = tokens_per_frame
@@ -331,6 +357,8 @@ class WorldKV:
         self._retrieval_frames = 0
         self._device_retrieved: dict[int, tuple[MemoryRows, ...]] = {}
         self._assembly: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._probe_frame = -1
+        self._probe_forward = -1
         self._prefetch_stream: torch.Stream | None = None
         self._prefetch_ready: dict[int, torch.Event] = {}
         self._active = False
@@ -689,6 +717,9 @@ class WorldKV:
         self._frames = frames
         self._commit = commit
         try:
+            if _ATTN_PROBE:
+                self._probe_forward = self._probe_forward + 1 if self._probe_frame == self.next_frame else 0
+                self._probe_frame = self.next_frame
             self._prefetch_bank_allocation(frames)
             self._prepare_staged_bank()
             yield
@@ -751,6 +782,49 @@ class WorldKV:
             torch.cat([*(previous.value[:, part] for part in slices), current.value], 1),
         )
 
+    @torch.no_grad()
+    def _probe_attention(
+        self,
+        layer: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        counts: tuple[int, int, int, int],
+    ) -> None:
+        assert _ATTN_PROBE
+        sink, retrieved, _, current = counts
+        samples = min(64, current)
+        indices = torch.arange(samples, device=query.device) * (current - 1) // max(1, samples - 1)
+        with torch.autocast(query.device.type, enabled=False):
+            # Full, non-causal attention for the selected current queries.
+            q = query[0, indices].transpose(0, 1).float()
+            logits = q @ key[0].permute(1, 2, 0).float()
+            logits.mul_(query.shape[-1] ** -0.5)
+            weights = logits.softmax(dim=-1)
+            per_head = torch.stack([part.sum(-1).mean(-1) for part in weights.split(counts, dim=-1)], dim=-1)
+            relative_change = 0.0
+            if retrieved:
+                v = value[0].transpose(0, 1).float()
+                full = weights @ v
+                del weights
+                # Mask scratch logits and recompute softmax for stable renormalization.
+                logits[..., sink : sink + retrieved] = -math.inf
+                without = logits.softmax(dim=-1) @ v
+                relative_change = ((full - without).norm(dim=-1) / full.norm(dim=-1).clamp_min(1e-12)).mean().item()
+        segments = ("sink", "retrieved", "recent", "current")
+        record = {
+            "next_frame": self.next_frame,
+            "layer": layer,
+            "forward_index": self._probe_forward,
+            "commit": self._commit,
+            "tokens": dict(zip(segments, counts)),
+            "mean_mass": dict(zip(segments, per_head.mean(0).tolist())),
+            "max_head_retrieved_mass": per_head[:, 1].max().item(),
+            "relative_output_change": relative_change,
+        }
+        with open(_ATTN_PROBE, "a") as f:
+            f.write(json.dumps(record) + "\n")
+
     def assemble(
         self, layer: int, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -770,14 +844,22 @@ class WorldKV:
             self._pending[layer] = MemoryRows(key.detach().clone(), value.detach().clone())
             self._stage_bank_layer(layer, self._pending[layer])
         previous = self.history[layer]
+        current_count = key.shape[1]
+        probe = layer in _ATTN_PROBE_LAYERS
         if previous is None:
+            if probe:
+                self._probe_attention(layer, query, key, value, (0, 0, 0, current_count))
             return key, value
         self._prefetch(key.device)
-        if layer in self._assembly:
-            assembled_key, assembled_value = self._assembly[layer]
-            assembled_key[:, -key.shape[1] :].copy_(key)
-            assembled_value[:, -value.shape[1] :].copy_(value)
-            return assembled_key, assembled_value
+        remap = _TIME_REMAP_FROM is not None and self.next_frame >= _TIME_REMAP_FROM and bool(self._retrieved)
+        remap_log = _RETRIEVAL_LOG if remap and len(self._seen) == 1 else None
+        assembled = self._assembly.get(layer)
+        if assembled is not None:
+            assembled_key, assembled_value = assembled
+            assembled_key[:, -current_count:].copy_(key)
+            assembled_value[:, -current_count:].copy_(value)
+            if not (probe or remap_log):
+                return assembled
         # Canonical history is an uncompressed sink followed by a contiguous
         # recent suffix. Its boundaries are known on the host, even for short
         # chunks. Avoid a GPU nonzero/scalar read and a gathered copy per layer.
@@ -794,18 +876,36 @@ class WorldKV:
             previous.tokens - sink_count,
             max(0, self.next_frame - tail_start) * self.tokens_per_frame,
         )
-        keys, values = [previous.key[:, :sink_count]], [previous.value[:, :sink_count]]
-        for retrieved in self._retrieved_rows(layer, key.device):
-            keys.append(retrieved.key)
-            values.append(retrieved.value)
-        if tail_count:
-            keys.append(previous.key[:, -tail_count:])
-            values.append(previous.value[:, -tail_count:])
-        keys.append(key)
-        values.append(value)
-        assembled = torch.cat(keys, 1), torch.cat(values, 1)
-        if self.config.reuse_attention_kv:
-            self._assembly[layer] = assembled
+        remaps = []
+        if remap and (assembled is None or remap_log):
+            tail_frames = tail_count // self.tokens_per_frame
+            retrieved_frames = sum(chunk.frames for chunk in self._retrieved)
+            start = self.next_frame - tail_frames - retrieved_frames
+            # _retrieve sorts by start, and _retrieved_rows preserves that order.
+            for chunk in self._retrieved:
+                new_start = chunk.start if _TIME_REMAP_ZERO else start
+                remaps.append((chunk.start, new_start, new_start - chunk.start))
+                start += chunk.frames
+        if assembled is None:
+            keys, values = [previous.key[:, :sink_count]], [previous.value[:, :sink_count]]
+            for index, retrieved in enumerate(self._retrieved_rows(layer, key.device)):
+                keys.append(_rotate_retrieved_time(retrieved.key, remaps[index][2]) if remaps else retrieved.key)
+                values.append(retrieved.value)
+            if tail_count:
+                keys.append(previous.key[:, -tail_count:])
+                values.append(previous.value[:, -tail_count:])
+            keys.append(key)
+            values.append(value)
+            assembled = torch.cat(keys, 1), torch.cat(values, 1)
+            if self.config.reuse_attention_kv:
+                self._assembly[layer] = assembled
+        if remap_log:
+            record = {"kind": "remap", "next_frame": self.next_frame, "chunks": remaps, "zero": _TIME_REMAP_ZERO}
+            with open(remap_log, "a") as f:
+                f.write(json.dumps(record) + "\n")
+        if probe:
+            retrieved_count = assembled[0].shape[1] - sink_count - tail_count - current_count
+            self._probe_attention(layer, query, *assembled, (sink_count, retrieved_count, tail_count, current_count))
         return assembled
 
     def close(self) -> None:
