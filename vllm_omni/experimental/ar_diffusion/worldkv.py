@@ -27,6 +27,7 @@ logger = init_logger(__name__)
 
 # Experiment switches (evidence 05).
 _RETRIEVAL_LOG = os.environ.get("WORLDKV_RETRIEVAL_LOG")
+_FIXED_POSE_SCORE = os.environ.get("WORLDKV_POSE_SCORE") == "fixed"
 _remap_from_env = os.environ.get("WORLDKV_TIME_REMAP_FROM")
 _TIME_REMAP_FROM = int(_remap_from_env) if _remap_from_env is not None else None
 _TIME_REMAP_ZERO = os.environ.get("WORLDKV_TIME_REMAP_ZERO") == "1"
@@ -394,11 +395,24 @@ class BankChunk:
         )
 
 
-def camera_distances(current: torch.Tensor, candidates: torch.Tensor) -> torch.Tensor:
+def camera_distances(
+    current: torch.Tensor, candidates: torch.Tensor, *, previous_pose: torch.Tensor | None = None
+) -> torch.Tensor:
     """WorldKV translation/rotation ranking, with finite zero-distance handling."""
     translation = (candidates[:, :3, 3] - current[:3, 3]).square().sum(-1)
     relative = candidates[:, :3, :3].transpose(-1, -2) @ current[:3, :3]
     rotation = torch.acos(((relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1))
+    if _FIXED_POSE_SCORE and translation.max() > 0:
+        radius = 0.30
+        distance = translation.sqrt()
+        if previous_pose is not None and (current[:3, 3] - previous_pose[:3, 3]).norm() < 1e-5:
+            # For rigid rotations, the Frobenius difference is sqrt(8) * sin(theta / 2).
+            # Compare it directly to avoid loss of precision near zero in acos(trace).
+            rotation_delta = (current[:3, :3] - previous_pose[:3, :3]).norm()
+            if rotation_delta < math.sqrt(8) * math.sin(math.radians(1e-3) / 2):
+                distance = (distance - radius).clamp_min(0)
+        theta_deg = (rotation.rad2deg() * 1e4).round() / 1e4
+        return theta_deg + 3.0 * (distance / radius).square()
     return translation / translation.max().clamp_min(1e-12) + rotation / rotation.max().clamp_min(1e-12)
 
 
@@ -598,7 +612,10 @@ class WorldKV:
         if not candidates:
             _log_retrieval(self, recent_start, [], None, [], ())
             return ()
-        distances = camera_distances(self.pose, torch.stack([chunk.pose for chunk in candidates]))
+        previous_pose = self.bank[next(reversed(self.bank))].pose if _FIXED_POSE_SCORE else None
+        distances = camera_distances(
+            self.pose, torch.stack([chunk.pose for chunk in candidates]), previous_pose=previous_pose
+        )
         ranked = torch.argsort(distances, stable=True).tolist()
         forced = next((start for lo, hi, start in _FORCE_RETRIEVE if lo <= self.next_frame <= hi), None)
         if forced is not None:

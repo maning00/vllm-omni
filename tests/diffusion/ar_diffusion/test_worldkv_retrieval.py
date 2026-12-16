@@ -47,12 +47,98 @@ def append(memory, start, *, camera=None):
             )
 
 
-def test_pose_scores_against_analytic_translation_and_rotation():
+def test_pose_scores_against_analytic_translation_and_rotation(monkeypatch):
+    monkeypatch.setattr(worldkv, "_FIXED_POSE_SCORE", False)
     candidates = torch.stack((pose(0, 0), pose(1, math.pi / 2), pose(2, math.pi)))
     torch.testing.assert_close(
         worldkv.camera_distances(pose(), candidates), torch.tensor([0, 0.75, 2.0], dtype=torch.float64)
     )
     assert torch.equal(worldkv.camera_distances(pose(), torch.stack([pose()] * 3)), torch.zeros(3, dtype=torch.float64))
+
+
+def test_fixed_pose_scores_are_independent_of_far_candidates(monkeypatch):
+    monkeypatch.setattr(worldkv, "_FIXED_POSE_SCORE", True)
+    candidates = torch.stack((pose(0.30, math.radians(2)), pose(0, math.radians(6))))
+    with_far_candidate = torch.cat((candidates, pose(10).unsqueeze(0)))
+    scores = worldkv.camera_distances(pose(), candidates)
+    extended_scores = worldkv.camera_distances(pose(), with_far_candidate)
+    torch.testing.assert_close(scores, torch.tensor([5.0, 6.0], dtype=torch.float64), atol=0, rtol=0)
+    assert torch.equal(scores, extended_scores[:2])
+    assert torch.argsort(extended_scores, stable=True).tolist() == [0, 1, 2]
+
+
+def test_fixed_pose_scores_match_legacy_exactly_for_g16(monkeypatch):
+    from tools_wk import replay_retrieval
+
+    segments = [
+        [8, ["", "", ""]],
+        [5, ["l", "l", "l"]],
+        [2, ["", "", ""]],
+        [5, ["l", "l", "l"]],
+        [6, ["", "", ""]],
+        [5, ["j", "j", "j"]],
+        [3, ["", "", ""]],
+    ]
+    poses = replay_retrieval.chunk_poses(replay_retrieval.parse_segments(segments))
+    captured = []
+    log_retrieval = replay_retrieval.worldkv._log_retrieval
+
+    def capture(memory, recent_start, candidates, distances, ranked, selected, forced=None):
+        if distances is not None:
+            captured.append((distances, ranked))
+        log_retrieval(memory, recent_start, candidates, distances, ranked, selected, forced)
+
+    monkeypatch.setattr(replay_retrieval.worldkv, "_log_retrieval", capture)
+    old = replay_retrieval.replay(poses, fixed=False)
+    legacy_scores = captured.copy()
+    captured.clear()
+    fixed = replay_retrieval.replay(poses, fixed=True)
+
+    assert len(old) == 34
+    assert old == fixed
+    for (old_scores, old_ranked), (fixed_scores, fixed_ranked) in zip(legacy_scores, captured, strict=True):
+        assert old_scores.dtype == fixed_scores.dtype == torch.float64
+        assert torch.equal(old_scores.view(torch.int64), fixed_scores.view(torch.int64))
+        assert old_ranked == fixed_ranked
+
+
+def test_fixed_pose_scores_retrieve_first_visit_on_tr():
+    from tools_wk import replay_retrieval
+
+    segments = [
+        [8, ["", "", ""]],
+        [5, ["l", "l", "l"]],
+        [2, ["", "", ""]],
+        [5, ["l", "l", "l"]],
+        [1, ["", "", ""]],
+        [3, ["w", "w", "w"]],
+        [1, ["s", "s", "s"]],
+        [1, ["", "", ""]],
+        [5, ["j", "j", "j"]],
+        [3, ["", "", ""]],
+    ]
+    poses = replay_retrieval.chunk_poses(replay_retrieval.parse_segments(segments))
+    old = [record["selected"] for record in replay_retrieval.replay(poses, fixed=False)]
+    fixed = [record["selected"] for record in replay_retrieval.replay(poses, fixed=True)]
+
+    assert len(old) == len(fixed) == 34
+    assert fixed[:26] == old[:26]
+    assert fixed[26:] == [[replay_retrieval.CHUNK_FRAMES * chunk] for chunk in (19, 18, 17, 16, 13, 13, 13, 13)]
+
+
+def test_fixed_pose_scores_apply_radius_only_when_stationary(monkeypatch):
+    monkeypatch.setattr(worldkv, "_FIXED_POSE_SCORE", True)
+    candidates = torch.stack((pose(0.25), pose(0.10), pose(0.60)))
+    stationary = worldkv.camera_distances(pose(), candidates, previous_pose=pose(9e-6, math.radians(9e-4)))
+    torch.testing.assert_close(stationary, torch.tensor([0.0, 0.0, 3.0], dtype=torch.float64))
+    assert torch.argsort(stationary, stable=True).tolist() == [0, 1, 2]
+
+    for previous in (None, pose(2e-5), pose(yaw=math.radians(2e-3))):
+        moving = worldkv.camera_distances(pose(), candidates, previous_pose=previous)
+        torch.testing.assert_close(
+            moving, 3.0 * (torch.tensor([0.25, 0.10, 0.60], dtype=torch.float64) / 0.30).square()
+        )
+        assert torch.argsort(moving, stable=True).tolist() == [1, 0, 2]
 
 
 def test_revisit_attention_matches_manual_chunks_without_duplicates():
