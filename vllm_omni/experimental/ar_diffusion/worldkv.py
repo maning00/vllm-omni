@@ -9,7 +9,9 @@ retention is preserved without Deep Forcing rebasing or query-based selection.
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import threading
 import weakref
 from collections.abc import Iterator, Mapping
@@ -22,6 +24,31 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Experiment instrumentation (evidence 05): one JSON line per retrieval when set.
+_RETRIEVAL_LOG = os.environ.get("WORLDKV_RETRIEVAL_LOG")
+
+
+def _yaw_deg(pose: torch.Tensor) -> float:
+    return round(math.degrees(math.atan2(float(pose[0, 2]), float(pose[2, 2]))), 2)
+
+
+def _log_retrieval(memory: WorldKV, recent_start: int, candidates: list, distances, ranked: list, selected) -> None:
+    if not _RETRIEVAL_LOG:
+        return
+    record = {
+        "next_frame": memory.next_frame,
+        "recent_start": recent_start,
+        "yaw_deg": _yaw_deg(memory.pose),
+        "position": [round(float(x), 4) for x in memory.pose[:3, 3]],
+        "bank_chunks": len(memory.bank),
+        "evicted_chunks": memory.evicted_chunks,
+        "candidates": len(candidates),
+        "top": [[candidates[i].start, round(float(distances[i]), 4), _yaw_deg(candidates[i].pose)] for i in ranked[:6]],
+        "selected": [chunk.start for chunk in selected],
+    }
+    with open(_RETRIEVAL_LOG, "a") as f:
+        f.write(json.dumps(record) + "\n")
 
 
 # type() instead of isinstance() below: bool is a subclass of int, and YAML
@@ -434,6 +461,7 @@ class WorldKV:
             if chunk.start >= self.config.sink_frames and chunk.start + chunk.frames <= recent_start
         ]
         if not candidates:
+            _log_retrieval(self, recent_start, [], None, [], ())
             return ()
         distances = camera_distances(self.pose, torch.stack([chunk.pose for chunk in candidates]))
         ranked = torch.argsort(distances, stable=True).tolist()
@@ -445,7 +473,9 @@ class WorldKV:
             if cost <= budget:
                 selected.append(chunk)
                 budget -= cost
-        return tuple(sorted(selected, key=lambda chunk: chunk.start))
+        selected = tuple(sorted(selected, key=lambda chunk: chunk.start))
+        _log_retrieval(self, recent_start, candidates, distances, ranked, selected)
+        return selected
 
     def _discard_bank_allocation(self) -> None:
         allocation, self._bank_allocation = self._bank_allocation, None
