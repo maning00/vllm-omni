@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 # Experiment switches (evidence 05).
 _RETRIEVAL_LOG = os.environ.get("WORLDKV_RETRIEVAL_LOG")
 _FIXED_POSE_SCORE = os.environ.get("WORLDKV_POSE_SCORE") == "fixed"
+CHUNK_POSE_SCORE = os.environ.get("WORLDKV_POSE_SCORE") == "chunk"
 _remap_from_env = os.environ.get("WORLDKV_TIME_REMAP_FROM")
 _TIME_REMAP_FROM = int(_remap_from_env) if _remap_from_env is not None else None
 _TIME_REMAP_ZERO = os.environ.get("WORLDKV_TIME_REMAP_ZERO") == "1"
@@ -280,12 +281,20 @@ class WorldKVConfig:
             raise ValueError("worldkv.retrieval_frames cannot fit one compressed chunk")
 
     def validate_bank_capacity(
-        self, layers: int, tokens_per_frame: int, heads: int, dim: int, itemsize: int, chunk_frames: int
+        self,
+        layers: int,
+        tokens_per_frame: int,
+        heads: int,
+        dim: int,
+        itemsize: int,
+        chunk_frames: int,
+        *,
+        frame_pose_bytes: int = 0,
     ) -> None:
         if not self.retrieval_frames:
             return
         tokens = tokens_per_frame + math.ceil((chunk_frames - 1) * tokens_per_frame * self.world_keep_ratio)
-        required = 128 + layers * tokens * 2 * heads * dim * itemsize
+        required = 128 + frame_pose_bytes + layers * tokens * 2 * heads * dim * itemsize
         if self.bank_bytes < required:
             raise ValueError(f"worldkv.bank_bytes={self.bank_bytes} cannot fit one compressed chunk ({required} bytes)")
 
@@ -387,33 +396,60 @@ class BankChunk:
     pose: torch.Tensor
     layers: tuple[MemoryRows, ...]
     ready: torch.Event | None = None
+    frame_poses: torch.Tensor | None = None
 
     @property
     def nbytes(self) -> int:
-        return self.pose.numel() * self.pose.element_size() + sum(
-            tensor.numel() * tensor.element_size() for rows in self.layers for tensor in (rows.key, rows.value)
+        frame_pose_bytes = self.frame_poses.nbytes if self.frame_poses is not None else 0
+        return (
+            self.pose.nbytes
+            + frame_pose_bytes
+            + sum(tensor.numel() * tensor.element_size() for rows in self.layers for tensor in (rows.key, rows.value))
         )
+
+
+def _pose_distance_components(current: torch.Tensor, candidates: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    translation = (candidates[..., :3, 3] - current[..., :3, 3]).square().sum(-1)
+    relative = candidates[..., :3, :3].transpose(-1, -2) @ current[..., :3, :3]
+    rotation = torch.acos(((relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1))
+    return translation, rotation
+
+
+def _is_stationary(current: torch.Tensor, previous_pose: torch.Tensor) -> bool:
+    if (current[:3, 3] - previous_pose[:3, 3]).norm() < 1e-5:
+        # For rigid rotations, the Frobenius difference is sqrt(8) * sin(theta / 2).
+        # Compare it directly to avoid loss of precision near zero in acos(trace).
+        rotation_delta = (current[:3, :3] - previous_pose[:3, :3]).norm()
+        return bool(rotation_delta < math.sqrt(8) * math.sin(math.radians(1e-3) / 2))
+    return False
+
+
+def _fixed_pose_distances(translation: torch.Tensor, rotation: torch.Tensor, *, stationary: bool) -> torch.Tensor:
+    radius = 0.30
+    distance = translation.sqrt()
+    if stationary:
+        distance = (distance - radius).clamp_min(0)
+    theta_deg = (rotation.rad2deg() * 1e4).round() / 1e4
+    return theta_deg + 3.0 * (distance / radius).square()
 
 
 def camera_distances(
     current: torch.Tensor, candidates: torch.Tensor, *, previous_pose: torch.Tensor | None = None
 ) -> torch.Tensor:
     """WorldKV translation/rotation ranking, with finite zero-distance handling."""
-    translation = (candidates[:, :3, 3] - current[:3, 3]).square().sum(-1)
-    relative = candidates[:, :3, :3].transpose(-1, -2) @ current[:3, :3]
-    rotation = torch.acos(((relative.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1))
-    if _FIXED_POSE_SCORE and translation.max() > 0:
-        radius = 0.30
-        distance = translation.sqrt()
-        if previous_pose is not None and (current[:3, 3] - previous_pose[:3, 3]).norm() < 1e-5:
-            # For rigid rotations, the Frobenius difference is sqrt(8) * sin(theta / 2).
-            # Compare it directly to avoid loss of precision near zero in acos(trace).
-            rotation_delta = (current[:3, :3] - previous_pose[:3, :3]).norm()
-            if rotation_delta < math.sqrt(8) * math.sin(math.radians(1e-3) / 2):
-                distance = (distance - radius).clamp_min(0)
-        theta_deg = (rotation.rad2deg() * 1e4).round() / 1e4
-        return theta_deg + 3.0 * (distance / radius).square()
+    translation, rotation = _pose_distance_components(current, candidates)
+    if (_FIXED_POSE_SCORE or CHUNK_POSE_SCORE) and translation.max() > 0:
+        return _fixed_pose_distances(
+            translation, rotation, stationary=previous_pose is not None and _is_stationary(current, previous_pose)
+        )
     return translation / translation.max().clamp_min(1e-12) + rotation / rotation.max().clamp_min(1e-12)
+
+
+def _chunk_pose_distance(current: torch.Tensor, candidate: torch.Tensor, *, stationary: bool) -> torch.Tensor:
+    # Broadcast to [current frames, candidate frames].
+    translation, rotation = _pose_distance_components(current[:, None], candidate[None])
+    pairs = _fixed_pose_distances(translation, rotation, stationary=stationary)
+    return pairs.amin(dim=1).mean() + pairs.amin(dim=0).mean()
 
 
 class _HostBankLedger:
@@ -472,6 +508,7 @@ class WorldKV:
         self.next_frame = 0
         self.bank: dict[int, BankChunk] = {}
         self.pose: torch.Tensor | None = None
+        self._frame_poses: torch.Tensor | None = None
         self._retrieved: tuple[BankChunk, ...] = ()
         self._retrieval_frames = 0
         self._device_retrieved: dict[int, tuple[MemoryRows, ...]] = {}
@@ -501,8 +538,8 @@ class WorldKV:
             # Request-local caches are dropped rather than closed.
             self._release_bank = weakref.finalize(self, _HOST_BANKS.release, config.bank_bytes)
 
-    def set_pose(self, pose: torch.Tensor) -> None:
-        """Supply a representative absolute C2W pose in the session coordinate frame."""
+    def set_pose(self, pose: torch.Tensor, *, frame_poses: torch.Tensor | None = None) -> None:
+        """Supply the representative C2W pose and optional per-frame poses in the session coordinate frame."""
         if self._active or self._closed:
             raise RuntimeError("Set camera pose only between WorldKV forwards")
         pose = pose.detach().to(device="cpu", dtype=torch.float64, copy=True)
@@ -515,9 +552,19 @@ class WorldKV:
             or not torch.allclose(pose[3], torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=pose.dtype))
         ):
             raise ValueError("WorldKV camera pose must be a rigid C2W transform")
-        if self.pose is None or not torch.equal(self.pose, pose):
+        if CHUNK_POSE_SCORE and frame_poses is not None:
+            frame_poses = frame_poses.detach().to(device="cpu", dtype=torch.float64, copy=True)
+            if frame_poses.ndim != 3 or frame_poses.shape[1:] != (4, 4) or not torch.isfinite(frame_poses).all():
+                raise ValueError("WorldKV requires finite camera frame poses with shape [frames, 4, 4]")
+        else:
+            frame_poses = None
+        frame_poses_changed = self._frame_poses is not frame_poses and (
+            self._frame_poses is None or frame_poses is None or not torch.equal(self._frame_poses, frame_poses)
+        )
+        if self.pose is None or not torch.equal(self.pose, pose) or frame_poses_changed:
             self._clear_retrieval()
         self.pose = pose
+        self._frame_poses = frame_poses
 
     def _clear_retrieval(self) -> None:
         self._retrieved = ()
@@ -612,10 +659,20 @@ class WorldKV:
         if not candidates:
             _log_retrieval(self, recent_start, [], None, [], ())
             return ()
-        previous_pose = self.bank[next(reversed(self.bank))].pose if _FIXED_POSE_SCORE else None
-        distances = camera_distances(
-            self.pose, torch.stack([chunk.pose for chunk in candidates]), previous_pose=previous_pose
-        )
+        previous_pose = self.bank[next(reversed(self.bank))].pose if _FIXED_POSE_SCORE or CHUNK_POSE_SCORE else None
+        frame_poses = self._frame_poses
+        if CHUNK_POSE_SCORE and frame_poses is not None and all(chunk.frame_poses is not None for chunk in candidates):
+            assert previous_pose is not None
+            stationary = _is_stationary(self.pose, previous_pose)
+            scores = []
+            for chunk in candidates:
+                assert chunk.frame_poses is not None
+                scores.append(_chunk_pose_distance(frame_poses, chunk.frame_poses, stationary=stationary))
+            distances = torch.stack(scores)
+        else:
+            distances = camera_distances(
+                self.pose, torch.stack([chunk.pose for chunk in candidates]), previous_pose=previous_pose
+            )
         ranked = torch.argsort(distances, stable=True).tolist()
         forced = next((start for lo, hi, start in _FORCE_RETRIEVE if lo <= self.next_frame <= hi), None)
         if forced is not None:
@@ -772,7 +829,14 @@ class WorldKV:
         # fallback discards staged storage, and copy failures abort the forward.
         if self._staged_bank is not None:
             return self._bank_with_chunk(
-                BankChunk(self.next_frame, self._frames, self.pose.clone(), self._staged_bank, self._publication)
+                BankChunk(
+                    self.next_frame,
+                    self._frames,
+                    self.pose.clone(),
+                    self._staged_bank,
+                    self._publication,
+                    frame_poses=self._frame_poses,
+                )
             )
         self._wait_publication()
         sources = []
@@ -829,7 +893,9 @@ class WorldKV:
             for source, target in zip(sources, layers):
                 target.key.copy_(source.key)
                 target.value.copy_(source.value)
-        chunk = BankChunk(self.next_frame, self._frames, self.pose.clone(), layers, ready)
+        chunk = BankChunk(
+            self.next_frame, self._frames, self.pose.clone(), layers, ready, frame_poses=self._frame_poses
+        )
         return self._bank_with_chunk(chunk)
 
     @contextmanager
@@ -839,6 +905,8 @@ class WorldKV:
         if start_frame != self.next_frame or frames <= 0:
             raise ValueError("WorldKV chunks must be contiguous and nonempty")
         self.config.validate_chunk_frames(frames)
+        if self._frame_poses is not None and len(self._frame_poses) != frames:
+            raise ValueError("WorldKV requires one camera pose per chunk frame")
         success = False
         if self._retrieval_frames != frames:
             self._clear_retrieval()
@@ -983,7 +1051,13 @@ class WorldKV:
         if key.shape[1] != self._frames * self.tokens_per_frame:
             raise ValueError("Current token count does not match WorldKV geometry")
         self.config.validate_bank_capacity(
-            self.num_layers, self.tokens_per_frame, key.shape[2], key.shape[3], key.element_size(), self._frames
+            self.num_layers,
+            self.tokens_per_frame,
+            key.shape[2],
+            key.shape[3],
+            key.element_size(),
+            self._frames,
+            frame_pose_bytes=self._frame_poses.nbytes if self._frame_poses is not None else 0,
         )
         self._seen.add(layer)
         if self._commit:
@@ -1085,6 +1159,7 @@ class WorldKV:
         self._seen.clear()
         self.bank.clear()
         self.pose = None
+        self._frame_poses = None
         self._clear_retrieval()
         self._closed = True
         self._copy_stream = None

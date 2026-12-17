@@ -1600,6 +1600,7 @@ class LingBotWorldCausalDMDPipeline(
         progress_bar: TqdmProgressBar[Any],
         initial_latents: torch.Tensor | None = None,
         camera_pose: torch.Tensor | None = None,
+        camera_frame_poses: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._dmd_blocks.generate_block(
             condition=condition,
@@ -1613,6 +1614,7 @@ class LingBotWorldCausalDMDPipeline(
             progress_bar=progress_bar,
             initial_latents=initial_latents,
             camera_pose=camera_pose,
+            camera_frame_poses=camera_frame_poses,
         )
 
     def _session_text_caches(
@@ -1834,8 +1836,12 @@ class LingBotWorldCausalDMDPipeline(
                 session_state=session_state,
             )
         retrieval_poses = None
+        use_chunk_pose_score = False
         memory_config = getattr(self, "_worldkv_config", None)
         if memory_config is not None and memory_config.retrieval_frames:
+            from vllm_omni.experimental.ar_diffusion.worldkv import CHUNK_POSE_SCORE
+
+            use_chunk_pose_score = CHUNK_POSE_SCORE
             trajectory = inputs.camera_trajectory
             if inputs.camera_actions is None:
                 trajectory = CameraTrajectory(
@@ -1870,6 +1876,11 @@ class LingBotWorldCausalDMDPipeline(
             ):
                 start_frame = first_start_frame + local_start_frame
                 stop_frame = local_start_frame + block_frames
+                pose_kwargs = {}
+                if retrieval_poses is not None:
+                    pose_kwargs["camera_pose"] = retrieval_poses[local_start_frame + block_frames // 2]
+                    if use_chunk_pose_score:
+                        pose_kwargs["camera_frame_poses"] = retrieval_poses[local_start_frame:stop_frame]
                 generated_blocks.append(
                     self._generate_block(
                         condition=condition[:, :, local_start_frame:stop_frame],
@@ -1884,11 +1895,7 @@ class LingBotWorldCausalDMDPipeline(
                         initial_latents=(
                             initial_noise[:, :, local_start_frame:stop_frame] if initial_noise is not None else None
                         ),
-                        **(
-                            {"camera_pose": retrieval_poses[local_start_frame + block_frames // 2]}
-                            if retrieval_poses is not None
-                            else {}
-                        ),
+                        **pose_kwargs,
                     )
                 )
         del initial_noise
@@ -2265,7 +2272,7 @@ class LingBotWorldCausalDMDPipeline(
                 initial_pitch=float(extra.get("camera_pitch", 0.0)),
             )
             extra["camera_pitch"] = camera_pitch
-            retrieval_pose = action_trajectory.poses[block_frames // 2]
+            retrieval_poses = action_trajectory.poses
             media_frames = self._chunk_media_frame_count(state, block_frames=block_frames)
             chunk_inputs = replace(
                 inputs,
@@ -2287,7 +2294,7 @@ class LingBotWorldCausalDMDPipeline(
             ):
                 raise ValueError("Cannot use mid-generation camera interaction together with camera_embedding_cache; ")
             trajectory = extra["camera_trajectory_cache"]
-            retrieval_pose = trajectory.poses[start_frame + block_frames // 2]
+            retrieval_poses = trajectory.poses[start_frame:stop_frame]
             camera = extra["camera_embedding_cache"][:, :, start_frame:stop_frame]
             camera_tail = CameraTrajectory(
                 poses=trajectory.poses[stop_frame - 1 : stop_frame].clone(),
@@ -2310,7 +2317,7 @@ class LingBotWorldCausalDMDPipeline(
                     "camera interaction must produce exactly one pose per latent frame; "
                     f"got {int(absolute_poses.shape[0])}, expected {num_latent_frames}."
                 )
-            retrieval_pose = absolute_poses[block_frames // 2]
+            retrieval_poses = absolute_poses
             action_trajectory = camera_trajectory_from_absolute_pose(
                 absolute_poses,
                 width=inputs.width,
@@ -2341,7 +2348,13 @@ class LingBotWorldCausalDMDPipeline(
             raise ValueError("LingBot World requires the runner-provided torch.Generator.")
         extra["condition"] = condition
         extra["camera"] = camera
-        extra["retrieval_pose"] = retrieval_pose
+        extra["retrieval_pose"] = retrieval_poses[block_frames // 2]
+        memory_config = getattr(self, "_worldkv_config", None)
+        if memory_config is not None and memory_config.retrieval_frames:
+            from vllm_omni.experimental.ar_diffusion.worldkv import CHUNK_POSE_SCORE
+
+            if CHUNK_POSE_SCORE:
+                extra["retrieval_frame_poses"] = retrieval_poses
         # One camera-modulation cache per block: the four probes and the
         # commit below are separate scheduler steps, so the block runner
         # cannot open the reuse window around them the way generate_block
@@ -2409,6 +2422,7 @@ class LingBotWorldCausalDMDPipeline(
             step_index=step_in_chunk,
             camera_cache=extra["camera_cache"],
             camera_pose=extra.get("retrieval_pose"),
+            camera_frame_poses=extra.get("retrieval_frame_poses"),
         )
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor, **kwargs: Any) -> None:
@@ -2453,6 +2467,7 @@ class LingBotWorldCausalDMDPipeline(
             start_frame=int(extra["start_frame"]),
             camera_cache=extra.pop("camera_cache"),
             camera_pose=extra.get("retrieval_pose"),
+            camera_frame_poses=extra.pop("retrieval_frame_poses", None),
         )
         completed_chunk_index = state.chunk_index
         inputs: _LingBotRequestInputs = extra["inputs"]

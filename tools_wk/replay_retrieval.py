@@ -49,15 +49,16 @@ def chunk_poses(chunks: LingBotCameraActionScript) -> list[torch.Tensor]:
         trajectory, pitch = integrate_lingbot_camera_actions(
             actions, width=832, height=480, initial_pose=tail, initial_pitch=pitch
         )
-        poses.append(trajectory.poses[CHUNK_FRAMES // 2])
+        poses.append(trajectory.poses)
         tail = trajectory.poses[-1].clone()
     return poses
 
 
-def replay(poses: list[torch.Tensor], *, fixed: bool) -> list[dict[str, Any]]:
+def replay(poses: list[torch.Tensor], *, fixed: bool, chunk: bool = False) -> list[dict[str, Any]]:
     # One row per latent frame and one layer preserve the budget in frame units.
     rows = torch.zeros((1, CHUNK_FRAMES, 1, 1), device="cpu")
-    chunk_bytes = 2 * rows.nbytes + poses[0].double().nbytes
+    pose_bytes = poses[0][CHUNK_FRAMES // 2].double().nbytes
+    chunk_bytes = 2 * rows.nbytes + pose_bytes * (1 + (CHUNK_FRAMES if chunk else 0))
     config = worldkv.WorldKVConfig(
         window_frames=18, sink_frames=9, retrieval_frames=3, bank_bytes=len(poses) * chunk_bytes
     )
@@ -67,6 +68,7 @@ def replay(poses: list[torch.Tensor], *, fixed: bool) -> list[dict[str, Any]]:
         with patch.multiple(
             worldkv,
             _FIXED_POSE_SCORE=fixed,
+            CHUNK_POSE_SCORE=chunk,
             _RETRIEVAL_LOG=path,
             _FORCE_RETRIEVE=(),
             _TIME_REMAP_FROM=None,
@@ -75,8 +77,8 @@ def replay(poses: list[torch.Tensor], *, fixed: bool) -> list[dict[str, Any]]:
         ):
             memory = worldkv.WorldKV(config, num_layers=1, tokens_per_frame=1)
             try:
-                for index, pose in enumerate(poses):
-                    memory.set_pose(pose)
+                for index, frame_poses in enumerate(poses):
+                    memory.set_pose(frame_poses[CHUNK_FRAMES // 2], frame_poses=frame_poses if chunk else None)
                     with memory.forward(index * CHUNK_FRAMES, CHUNK_FRAMES, commit=True):
                         memory.assemble(0, rows, rows, rows)
             finally:
@@ -95,9 +97,14 @@ def main() -> None:
         poses = chunk_poses(parse_segments(json.loads(args.segments)))
     except ValueError as exc:
         parser.error(str(exc))
-    for index, (old, fixed) in enumerate(zip(replay(poses, fixed=False), replay(poses, fixed=True), strict=True)):
+    results = (
+        replay(poses, fixed=False),
+        replay(poses, fixed=True),
+        replay(poses, fixed=False, chunk=True),
+    )
+    for index, (old, fixed, chunk) in enumerate(zip(*results, strict=True)):
         record = {"chunk": index, "next_frame": old["next_frame"], "candidates": old["candidates"]}
-        for name, result in (("old", old), ("fixed", fixed)):
+        for name, result in (("old", old), ("fixed", fixed), ("chunk_score", chunk)):
             selected = result["selected"]
             record[name] = {
                 "selected_chunk": selected[0] // CHUNK_FRAMES if selected else None,

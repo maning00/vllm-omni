@@ -35,8 +35,8 @@ def state(**kwargs):
     )
 
 
-def append(memory, start, *, camera=None):
-    memory.set_pose(pose(start) if camera is None else camera)
+def append(memory, start, *, camera=None, frame_poses=None):
+    memory.set_pose(pose(start) if camera is None else camera, frame_poses=frame_poses)
     with memory.forward(start, 2, commit=True):
         for layer in range(2):
             memory.assemble(
@@ -67,7 +67,7 @@ def test_fixed_pose_scores_are_independent_of_far_candidates(monkeypatch):
     assert torch.argsort(extended_scores, stable=True).tolist() == [0, 1, 2]
 
 
-def test_fixed_pose_scores_match_legacy_exactly_for_g16(monkeypatch):
+def test_pose_score_modes_for_g16(monkeypatch):
     from tools_wk import replay_retrieval
 
     segments = [
@@ -100,6 +100,32 @@ def test_fixed_pose_scores_match_legacy_exactly_for_g16(monkeypatch):
         assert old_scores.dtype == fixed_scores.dtype == torch.float64
         assert torch.equal(old_scores.view(torch.int64), fixed_scores.view(torch.int64))
         assert old_ranked == fixed_ranked
+
+    chunk_records = replay_retrieval.replay(poses, fixed=False, chunk=True)
+    chunk = [record["selected"] for record in chunk_records]
+    assert chunk[:26] == [record["selected"] for record in fixed[:26]]
+    # The final three static chunks tie at zero with first-pass chunks 13 and 14.
+    assert chunk[26:] == [[replay_retrieval.CHUNK_FRAMES * index] for index in (19, 18, 17, 16, 15, 13, 13, 13)]
+    assert [entry[:2] for entry in chunk_records[31]["top"][:2]] == [[39, 0.0], [42, 0.0]]
+
+
+def test_chunk_pose_scores_fall_back_when_a_candidate_has_no_frame_poses(monkeypatch):
+    monkeypatch.setattr(worldkv, "CHUNK_POSE_SCORE", True)
+    memory = state()
+    try:
+        append(memory, 0)
+        append(memory, 2, camera=pose(0.10))
+        append(memory, 4, camera=pose(0.20), frame_poses=torch.stack((pose(), pose(0.20))))
+        append(memory, 6)
+        # Chunk 4 has the same frame set as the query, but chunk 2 has the
+        # closer representative pose and forces representative scoring for both.
+        memory.set_pose(pose(), frame_poses=torch.stack((pose(0.20), pose())))
+        with memory.forward(8, 2, commit=False):
+            assert [chunk.start for chunk in memory._retrieved] == [2]
+            for layer in range(memory.num_layers):
+                memory.assemble(layer, raw(8), raw(8), raw(8))
+    finally:
+        memory.close()
 
 
 def test_fixed_pose_scores_retrieve_first_visit_on_tr():

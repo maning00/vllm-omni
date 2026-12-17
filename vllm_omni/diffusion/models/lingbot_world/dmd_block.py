@@ -101,6 +101,7 @@ class LingBotDMDBlockRunner:
         ar: ARBlockContext,
         commit_current: bool,
         camera_pose: torch.Tensor | None = None,
+        camera_frame_poses: torch.Tensor | None = None,
     ) -> LingBotTransformerCache:
         patch_frames, patch_height, patch_width = self.transformer.config.patch_size
         frames = condition.shape[2] // patch_frames
@@ -114,7 +115,7 @@ class LingBotDMDBlockRunner:
                 tokens_per_frame=height * width,
             )
             if camera_pose is not None:
-                memory.set_pose(camera_pose)
+                memory.set_pose(camera_pose, frame_poses=camera_frame_poses)
             return LingBotTransformerCache([], ar.cross_attention, worldkv=memory)
         return LingBotTransformerCache(
             self_attention=ar.state.get_kv_caches(
@@ -133,13 +134,20 @@ class LingBotDMDBlockRunner:
         ar: ARBlockContext | None,
         commit_current: bool,
         camera_pose: torch.Tensor | None = None,
+        camera_frame_poses: torch.Tensor | None = None,
     ) -> LingBotTransformerCache:
         """Pick the cache one transformer call sees: paged when a session is
         bound, else the caller's request-local cache."""
         if ar is not None:
-            return self._paged_cache(condition=condition, ar=ar, commit_current=commit_current, camera_pose=camera_pose)
+            return self._paged_cache(
+                condition=condition,
+                ar=ar,
+                commit_current=commit_current,
+                camera_pose=camera_pose,
+                camera_frame_poses=camera_frame_poses,
+            )
         if cache is not None and cache.worldkv is not None and camera_pose is not None:
-            cache.worldkv.set_pose(camera_pose)
+            cache.worldkv.set_pose(camera_pose, frame_poses=camera_frame_poses)
         return cast(LingBotTransformerCache, cache)
 
     # ── one block ────────────────────────────────────────────────────────
@@ -158,6 +166,7 @@ class LingBotDMDBlockRunner:
         step_index: int,
         camera_cache: CameraModulationCache | None = None,
         camera_pose: torch.Tensor | None = None,
+        camera_frame_poses: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict flow for one denoise step.
 
@@ -182,7 +191,12 @@ class LingBotDMDBlockRunner:
             encoder_hidden_states=prompt_embeds,
             camera_hidden_states=camera,
             cache=self._block_cache(
-                condition=condition, cache=cache, ar=ar, commit_current=commit_probe, camera_pose=camera_pose
+                condition=condition,
+                cache=cache,
+                ar=ar,
+                commit_current=commit_probe,
+                camera_pose=camera_pose,
+                camera_frame_poses=camera_frame_poses,
             ),
             start_frame=start_frame,
             update_cache=commit_probe,
@@ -238,6 +252,7 @@ class LingBotDMDBlockRunner:
         start_frame: int,
         camera_cache: CameraModulationCache | None = None,
         camera_pose: torch.Tensor | None = None,
+        camera_frame_poses: torch.Tensor | None = None,
     ) -> None:
         """Write the finished block's clean x0 into KV and commit its pages.
 
@@ -297,7 +312,12 @@ class LingBotDMDBlockRunner:
             encoder_hidden_states=prompt_embeds,
             camera_hidden_states=camera,
             cache=self._block_cache(
-                condition=condition, cache=cache, ar=ar, commit_current=True, camera_pose=camera_pose
+                condition=condition,
+                cache=cache,
+                ar=ar,
+                commit_current=True,
+                camera_pose=camera_pose,
+                camera_frame_poses=camera_frame_poses,
             ),
             start_frame=start_frame,
             update_cache=True,
@@ -325,6 +345,7 @@ class LingBotDMDBlockRunner:
         progress_bar: TqdmProgressBar[Any],
         initial_latents: torch.Tensor | None = None,
         camera_pose: torch.Tensor | None = None,
+        camera_frame_poses: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Request mode: all probes of one block, then its commit."""
         block_shape = (1, self.transformer.config.out_channels, *condition.shape[2:5])
@@ -350,6 +371,7 @@ class LingBotDMDBlockRunner:
                 step_index=step_index,
                 camera_cache=camera_cache,
                 camera_pose=camera_pose,
+                camera_frame_poses=camera_frame_poses,
             )
             next_sigma = schedule[step_index + 1].noise_sigma if step_index + 1 < len(schedule) else None
             current_latents = self.apply_transition(
@@ -366,5 +388,6 @@ class LingBotDMDBlockRunner:
             start_frame=start_frame,
             camera_cache=camera_cache,
             camera_pose=camera_pose,
+            camera_frame_poses=camera_frame_poses,
         )
         return current_latents
