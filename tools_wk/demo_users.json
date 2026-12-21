@@ -1,0 +1,326 @@
+{
+  "G16": [
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [
+        "l"
+      ],
+      [
+        "l"
+      ],
+      [
+        "l"
+      ]
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [
+        "j"
+      ],
+      [
+        "j"
+      ],
+      [
+        "j"
+      ]
+    ],
+    [
+      [
+        "j"
+      ],
+      [
+        "j"
+      ],
+      [
+        "j"
+      ]
+    ],
+    [
+      [
+        "j"
+      ],
+      [
+        "j"
+      ],
+      [
+        "j"
+      ]
+    ],
+    [
+      [
+        "j"
+      ],
+      [
+        "j"
+      ],
+      [
+        "j"
+      ]
+    ],
+    [
+      [
+        "j"
+      ],
+      [
+        "j"
+      ],
+      [
+        "j"
+      ]
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ],
+    [
+      [],
+      [],
+      []
+    ]
+  ],
+  "users": [
+    {
+      "id": "A",
+      "image": "/data/repo/examples/02/image.jpg",
+      "prompt": "A sun-drenched urban alley in the late afternoon: a large industrial building with a yellow stripe and graffiti-covered walls, overhead power lines and distant skyscrapers. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "seed": 42,
+      "actions": "G16",
+      "umbp": "/data/wk_runs/ch-alley-new"
+    },
+    {
+      "id": "B",
+      "image": "/data/repo/examples/01/image.jpg",
+      "prompt": "Stonehenge on a misty, overcast day: the ancient standing stones stand in serene stillness on open grassland. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "seed": 42,
+      "actions": "G16",
+      "umbp": "/data/wk_runs/ch-s42-new",
+      "none": "/data/wk_runs/rv-g16-native"
+    },
+    {
+      "id": "C",
+      "image": "/data/repo/examples/03/image.jpg",
+      "prompt": "A lone leafy tree stands in a clear blue lake, with rugged mountains, distant snowcapped peaks and white clouds reflected in the water. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "seed": 42,
+      "actions": "G16"
+    },
+    {
+      "id": "D",
+      "image": "/data/wk_scenes/04/image.jpg",
+      "prompt": "The Great Wall of China on a sunny autumn day: a stone walkway between crenellated brick battlements winds over hills covered in golden-brown trees toward stone watchtowers under a clear blue sky. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "seed": 42,
+      "actions": "G16",
+      "umbp": "/data/wk_runs/cur-wall42"
+    },
+    {
+      "id": "E",
+      "image": "/demo/scenes/kyoto.jpg",
+      "seed": 42,
+      "actions": "G16",
+      "prompt": "A quiet traditional street in Kyoto's Gion district in warm late-afternoon light: two-storey dark wooden machiya townhouses with latticed windows and lanterns, a stone-paved road, utility poles and overhead wires. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+    },
+    {
+      "id": "F",
+      "image": "/demo/scenes/venice.jpg",
+      "seed": 42,
+      "actions": "G16",
+      "prompt": "Campo San Stae in Venice on a clear morning: a wide stone-paved square beside the Grand Canal, a white marble palazzo and church facade, iron lamp posts and colourful historic buildings lining the canal under a blue sky. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+    },
+    {
+      "id": "G",
+      "image": "/demo/scenes/santorini.jpg",
+      "seed": 42,
+      "actions": "G16",
+      "prompt": "A whitewashed cliffside walkway in Oia, Santorini on a clear summer day: white walls and stone paving, terraces with blue umbrellas, and the deep blue Aegean Sea with the caldera cliffs on the horizon. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+    },
+    {
+      "id": "H",
+      "image": "/demo/scenes/forbidden.jpg",
+      "seed": 42,
+      "actions": "G16",
+      "prompt": "A courtyard of the Forbidden City in Beijing on a hazy summer day: a bronze dragon-headed tortoise on a carved white marble balustrade, red palace halls with golden glazed-tile roofs around a wide stone-paved square. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+    }
+  ]
+}
