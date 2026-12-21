@@ -66,6 +66,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         adapters: Mapping[str, ARDiffusionRequestAdapter],
         *,
         num_layers: int,
+        park_backend: ARDiffusionParkBackend | None = None,
+        park_staging: torch.Tensor | None = None,
     ) -> None:
         expected = tuple(kv_branch.name for kv_branch in kv_cache.kv_branches)
         if set(adapters) != set(expected):
@@ -82,6 +84,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._paged_tasks: dict[str, PagedKVTask] = {}
         self._closed = False
         self._segments: dict[str, ARDiffusionSegmentedKVState] = {}
+        self._park_backend = park_backend
+        self._park_staging = park_staging
         self._worldkv_memories: dict[str, WorldKV] = {}
         self.conditioning_kv = ConditioningKVScope(kv_cache, session_id, num_layers)
 
@@ -95,6 +99,9 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
                 config,
                 num_layers=self.num_layers,
                 tokens_per_frame=tokens_per_frame,
+                backend=self._park_backend,
+                staging=self._park_staging,
+                session_id=self.session_id,
             )
         memory = self._worldkv_memories[kv_branch]
         if (memory.config, memory.tokens_per_frame) != (config, tokens_per_frame):
@@ -244,8 +251,10 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
 
     @property
     def can_park(self) -> bool:
-        return not (self._worldkv_memories or self._segments) and all(
-            ctx is None for ctx in self._paged_pending.values()
+        return (
+            not self._segments
+            and all(ctx is None for ctx in self._paged_pending.values())
+            and all(memory.can_park for memory in self._worldkv_memories.values())
         )
 
     def _history_tensors(self, prefix: str) -> Iterator[tuple[str, torch.Tensor]]:
@@ -257,9 +266,14 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self, backend: ARDiffusionParkBackend, staging: torch.Tensor, *, prefix: str, keys: list[str]
     ) -> dict[str, ParkedKVBranch]:
         if not self.can_park:
-            raise RuntimeError(
-                "Cannot park AR-Diffusion KV with WorldKV, segmented history, or a pending paged forward"
-            )
+            raise RuntimeError("Cannot park AR-Diffusion KV with unsupported history or a pending forward")
+        if self._worldkv_memories:
+            # LingBot bypasses paged self-KV entirely in WorldKV mode.
+            if any(self._committed.values()):
+                raise RuntimeError("Cannot park mixed WorldKV and paged history")
+            for name, memory in self._worldkv_memories.items():
+                memory.snapshot_window(f"{prefix}/{name}", keys)
+            return {}
         frame = self.kv_cache.spec.chunk_size
         branches = {}
         stream = torch.accelerator.current_stream(staging.device) if staging.device.type != "cpu" else None

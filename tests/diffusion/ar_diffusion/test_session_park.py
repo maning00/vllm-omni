@@ -19,7 +19,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged import visible_window_bl
 from vllm_omni.experimental.ar_diffusion.kv_cache.park import HostParkBackend, UMBPParkBackend
 from vllm_omni.experimental.ar_diffusion.runner import paging_block_size
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
-from vllm_omni.experimental.ar_diffusion.worldkv import WorldKVConfig
+from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV, WorldKVConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -111,8 +111,8 @@ def test_park_replays_ragged_pages_and_continues(width, monkeypatch):
         torch.testing.assert_close(kv.value_cache(0)[page_ids, :, 0, 0][valid], -(positions[valid] + 1).float())
 
 
-@pytest.mark.parametrize("history", ["worldkv", "segmented"])
-def test_snapshot_rejects_nonpaged_history(history):
+@pytest.mark.parametrize("history", ["host_worldkv", "segmented"])
+def test_snapshot_rejects_unsupported_history(history):
     if history == "segmented":
         state = make_segmented_state(make_segmented_cache())
         state.segmented(MAIN)
@@ -303,6 +303,7 @@ def umbp(monkeypatch):
 
     client.register_memory = register
     client.put_from_ptr = put
+    client.exists = objects.__contains__
     client.get_into_ptr = get
     client.batch_remove = remove
     client.deregister_memory = registered.remove
@@ -366,3 +367,91 @@ def test_umbp_partial_drop_returns_budget_once(umbp):
     backend.drop(keys)
     assert backend._bytes == 0
     backend.close()
+
+
+def _worldkv_tick(memory, start):
+    memory.set_pose(torch.eye(4))
+    x = torch.arange(8, dtype=torch.float32).view(1, 2, 1, 4) + 10 * start
+    with memory.forward(start, 1, commit=True):
+        return memory.assemble(0, x, x, -x)
+
+
+def _worldkv_runner(umbp):
+    backend, staging, _ = umbp
+    runner = _runner()
+    runner._park_backend = backend
+    runner._park_staging = staging.view(1, 2, 1, 2, 1, 4)
+    runner.ar_diffusion_kv_config.session_park = backend._config
+    runner.pipeline.sessions["a"] = 0
+    config = WorldKVConfig(
+        storage="umbp", window_frames=4, sink_frames=1, retrieval_frames=1, bank_bytes=3 * (128 + 64)
+    )
+    state = runner._get_or_create_session("a")
+    return runner, state.worldkv(MAIN, config, tokens_per_frame=2)
+
+
+def test_worldkv_umbp_retrieval_and_fifo(umbp):
+    backend, _, client = umbp
+    runner, memory = _worldkv_runner(umbp)
+    reference = WorldKV(replace(memory.config, storage="host"), num_layers=1, tokens_per_frame=2)
+    # Equal poses select the oldest candidate. Frame 1 has left the window by frame 4.
+    for start in range(6):
+        expected = _worldkv_tick(reference, start)
+        actual = _worldkv_tick(memory, start)
+        assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
+        assert list(memory.bank) == list(reference.bank)
+        assert memory.bank_nbytes == reference.bank_nbytes
+        assert all(not chunk.layers for chunk in memory.bank.values())
+        assert set(client.objects) == {chunk.umbp_key for chunk in memory.bank.values()}
+        assert backend.used_bytes == len(memory.bank) * 128
+    assert list(memory.bank) == [3, 4, 5] and memory._release_bank is None
+    runner.close_session("a")
+    reference.close()
+    assert not client.objects and backend.used_bytes == 0
+
+
+def test_worldkv_resume_matches_uninterrupted(umbp):
+    backend, _, client = umbp
+    runner, memory = _worldkv_runner(umbp)
+    reference = WorldKV(replace(memory.config, storage="host"), num_layers=1, tokens_per_frame=2)
+    for start in range(4):
+        _worldkv_tick(reference, start)
+        _worldkv_tick(memory, start)
+    bank_keys = set(client.objects)
+    assert runner._sessions["a"].can_park
+    runner._get_or_create_session("b")
+    assert memory.history == [None] and runner._parked_bytes == 3 * 128 + 8
+    assert len(client.objects) == len(bank_keys) + 3
+    runner.close_session("b")
+    state = runner._get_or_create_session("a")
+    assert state.worldkv(MAIN, memory.config, tokens_per_frame=2) is memory
+    assert set(client.objects) == bank_keys and runner._parked_bytes == 0
+    for start in range(4, 7):
+        actual, expected = _worldkv_tick(memory, start), _worldkv_tick(reference, start)
+        assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
+    runner._park_session("a")
+    runner.reset_session("a")
+    reference.close()
+    assert not client.objects and runner._parked_bytes == backend.used_bytes == 0
+
+
+def test_worldkv_partial_window_failure_keeps_resident(umbp, monkeypatch):
+    backend, _, client = umbp
+    runner, memory = _worldkv_runner(umbp)
+    for start in range(3):
+        _worldkv_tick(memory, start)
+    bank_keys = set(client.objects)
+    put = client.put_from_ptr
+
+    def fail_second(key, ptr, size):
+        return put(key, ptr, size) and not key.endswith("/window/2")
+
+    monkeypatch.setattr(client, "put_from_ptr", fail_second)
+    with pytest.raises(RuntimeError, match="failed to store"):
+        runner._get_or_create_session("b")
+    assert set(client.objects) == bank_keys and backend.used_bytes == len(bank_keys) * 128
+    assert not runner._parked_sessions and runner._parked_bytes == 0
+    assert runner._sessions["a"]._worldkv_memories[MAIN] is memory
+    _worldkv_tick(memory, 3)
+    runner.close_session("a")
+    assert not client.objects and backend.used_bytes == 0

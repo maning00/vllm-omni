@@ -13,7 +13,6 @@ import torch
 
 from tests.diffusion.models.lingbot_world import test_pipeline_lingbot_world as base
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
-from vllm_omni.experimental.ar_diffusion.worldkv import WorldKVConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -160,16 +159,19 @@ def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed,
         torch.testing.assert_close(transformer.calls[index * 5]["hidden_states"][:, :16], initial, rtol=0, atol=0)
 
 
-def test_worldkv_is_incompatible_with_session_park():
+def test_worldkv_parking_requires_matching_umbp_storage():
     config = base._od_config()
-    config.model_config.update(worldkv={}, ar_diffusion_kv_config={"session_park": {"enabled": True, "max_bytes": 1}})
+    park = {"enabled": True, "backend": "umbp", "max_bytes": 4096, "umbp": {"dram_bytes": 16384}}
+    config.model_config.update(worldkv={}, ar_diffusion_kv_config={"session_park": park})
     with pytest.raises(ValueError, match="WorldKV.*session_park"):
         base._pipeline(base.lingbot_pipeline, od_config=config)
 
-    pipeline, _ = _pipeline()
-    pipeline._worldkv_config = WorldKVConfig()
-    with pytest.raises(RuntimeError, match="WorldKV enabled"):
-        pipeline.park_ar_diffusion_session("world-1")
+    config.model_config["worldkv"] = dict(storage="umbp", window_frames=9, retrieval_frames=3, bank_bytes=4096)
+    pipeline = base._pipeline(base.lingbot_pipeline, od_config=config)
+    assert pipeline.park_ar_diffusion_session("world-1") is None
+    park["enabled"] = False
+    with pytest.raises(ValueError, match="WorldKV.*session_park"):
+        base._pipeline(base.lingbot_pipeline, od_config=config)
 
 
 def test_independent_requests_own_distinct_noise_and_abort_releases_retired_batch():

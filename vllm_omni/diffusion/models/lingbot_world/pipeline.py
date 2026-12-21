@@ -8,7 +8,7 @@ import functools
 import math
 import os
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
@@ -671,8 +671,12 @@ class LingBotWorldCausalDMDPipeline(
         if worldkv_value is not None:
             from vllm_omni.experimental.ar_diffusion.kv_cache.config import resolve_ar_diffusion_kv_config
 
-            if resolve_ar_diffusion_kv_config(od_config).session_park.enabled:
-                raise ValueError("LingBot WorldKV is incompatible with session_park")
+            park = resolve_ar_diffusion_kv_config(od_config).session_park
+            if isinstance(worldkv_value, Mapping) and worldkv_value.get("storage") == "umbp":
+                if not park.enabled or park.backend != "umbp":
+                    raise ValueError("WorldKV storage=umbp requires enabled session_park with backend=umbp")
+            elif park.enabled:
+                raise ValueError("WorldKV with session_park requires storage=umbp")
             if not od_config.enforce_eager or reuse_last_step_kv or share_first_block:
                 raise ValueError("worldkv requires eager clean commits without first-block sharing")
             # _validate_parallel_config already rejects pipeline, ring, CFG and VAE parallelism.
@@ -889,6 +893,11 @@ class LingBotWorldCausalDMDPipeline(
             sink_frames=sink_frames,
             kv_branches=(ARDiffusionKVBranchSpec(self._AR_BRANCH, 0),),
             session_capacity=2,
+            worldkv_window_chunks=(
+                (memory_config.window_frames - memory_config.retrieval_frames) // condition_latent_frames
+                if memory_config is not None and memory_config.storage == "umbp"
+                else 0
+            ),
             cross_attention=(
                 ARDiffusionCrossAttentionKVSpec(
                     self._AR_TEXT_CACHE,
@@ -999,8 +1008,6 @@ class LingBotWorldCausalDMDPipeline(
         self._release_streaming_decode_state(session_id)
 
     def park_ar_diffusion_session(self, session_id: str) -> tuple[_LingBotARSessionState, int] | None:
-        if self._worldkv_config is not None:
-            raise RuntimeError("Cannot park a LingBot session with WorldKV enabled")
         state = self._ar_sessions.get(session_id)
         if state is None or state.next_chunk_index == 0:
             return None

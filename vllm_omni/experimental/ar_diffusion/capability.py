@@ -158,6 +158,8 @@ class ARDiffusionKVCacheSpec:
     model_owned_state_bytes_per_session: int = 0
     max_scratch_frames_per_branch: int | None = None
     segmented: ARDiffusionSegmentedKVSpec | None = None
+    # Whole all-layer chunks in the maximum UMBP window, excluding retrieval.
+    worldkv_window_chunks: int = 0
 
     def __post_init__(self) -> None:
         positive_fields = {

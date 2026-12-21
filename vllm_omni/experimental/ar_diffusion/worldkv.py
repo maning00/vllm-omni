@@ -18,10 +18,15 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import psutil
 import torch
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm_omni.experimental.ar_diffusion.kv_cache.park import ARDiffusionParkBackend
 
 logger = init_logger(__name__)
 
@@ -209,6 +214,7 @@ class WorldKVConfig:
     # Process-wide cap on the bank_bytes reserved by live memories; None uses
     # the host's physical memory.
     host_bank_limit_bytes: int | None = None
+    storage: str = "host"
 
     def __post_init__(self) -> None:
         # Values come from untyped YAML, so check each field's type first and
@@ -225,6 +231,13 @@ class WorldKVConfig:
         if self.host_bank_limit_bytes is not None:
             _require_int("host_bank_limit_bytes", self.host_bank_limit_bytes, minimum=1)
 
+        if self.storage not in ("host", "umbp"):
+            raise ValueError("worldkv.storage must be host or umbp")
+        if self.storage == "umbp":
+            if not self.retrieval_frames or self.world_keep_ratio != 1:
+                raise ValueError("WorldKV UMBP requires uncompressed retrieval")
+            if self.prefetch_kv or self.prefetch_bank_allocation or self.layerwise_bank_copy:
+                raise ValueError("WorldKV UMBP does not support host bank transfer options")
         if self.window_frames <= self.sink_frames:
             raise ValueError("worldkv.window_frames must exceed sink_frames")
         if self.world_score not in ("pairwise_mean", "centroid"):
@@ -267,6 +280,8 @@ class WorldKVConfig:
 
     def validate_chunk_frames(self, chunk_frames: int) -> None:
         """Reject chunk geometry that would fail or silently lose history at run time."""
+        if self.storage == "umbp" and (self.retrieval_frames != chunk_frames or self.window_frames % chunk_frames):
+            raise ValueError("WorldKV UMBP requires one retrieval chunk and a chunk-aligned window")
         if self.sink_frames + self.retrieval_frames + chunk_frames > self.window_frames:
             raise ValueError("WorldKV must fit sink, retrieval and the complete current chunk")
         if not self.retrieval_frames:
@@ -398,14 +413,19 @@ class BankChunk:
     ready: torch.Event | None = None
     frame_poses: torch.Tensor | None = None
 
+    umbp_key: str | None = None
+    kv_bytes: int = 0
+    tokens: int = 0
+
+    def __post_init__(self) -> None:
+        if self.layers:
+            object.__setattr__(self, "tokens", max(rows.tokens for rows in self.layers))
+            object.__setattr__(self, "kv_bytes", sum(row.key.nbytes + row.value.nbytes for row in self.layers))
+
     @property
     def nbytes(self) -> int:
         frame_pose_bytes = self.frame_poses.nbytes if self.frame_poses is not None else 0
-        return (
-            self.pose.nbytes
-            + frame_pose_bytes
-            + sum(tensor.numel() * tensor.element_size() for rows in self.layers for tensor in (rows.key, rows.value))
-        )
+        return self.pose.nbytes + frame_pose_bytes + self.kv_bytes
 
 
 def _pose_distance_components(current: torch.Tensor, candidates: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -491,7 +511,25 @@ class WorldKV:
     reduction before enabling compression.
     """
 
-    def __init__(self, config: WorldKVConfig, *, num_layers: int, tokens_per_frame: int):
+    def __init__(
+        self,
+        config: WorldKVConfig,
+        *,
+        num_layers: int,
+        tokens_per_frame: int,
+        backend: ARDiffusionParkBackend | None = None,
+        staging: torch.Tensor | None = None,
+        session_id: str = "",
+    ):
+        self._backend = backend if config.storage == "umbp" else None
+        self._staging = staging if config.storage == "umbp" else None
+        if config.storage == "umbp":
+            if backend is None or staging is None or not session_id:
+                raise ValueError("WorldKV UMBP requires runner-owned session_park storage")
+            config.validate_chunk_frames(config.retrieval_frames)
+            if staging.ndim != 6 or staging.shape[:4] != (num_layers, 2, 1, tokens_per_frame * config.retrieval_frames):
+                raise ValueError("Invalid WorldKV UMBP staging geometry")
+            self._prefix = f"worldkv/{session_id}/{uuid4().hex}"
         if num_layers <= 0 or tokens_per_frame <= 0:
             raise ValueError("Invalid WorldKV geometry")
         if _TIME_REMAP_FROM is not None and config.world_keep_ratio != 1.0:
@@ -532,7 +570,7 @@ class WorldKV:
         self._staged_bank: tuple[MemoryRows, ...] | None = None
         self.evicted_chunks = 0
         self._release_bank: weakref.finalize | None = None
-        if config.retrieval_frames:
+        if config.retrieval_frames and self._backend is None:
             limit = config.host_bank_limit_bytes or psutil.virtual_memory().total
             _HOST_BANKS.reserve(config.bank_bytes, limit)
             # Request-local caches are dropped rather than closed.
@@ -575,6 +613,63 @@ class WorldKV:
         self._device_retrieved.clear()
         self._assembly.clear()
 
+    @property
+    def can_park(self) -> bool:
+        return self._backend is not None and not (self._active or self._closed or self._retrieval_frames)
+
+    def _sync_staging(self) -> None:
+        assert self._staging is not None
+        if self._staging.device.type != "cpu":
+            torch.accelerator.current_stream(self._staging.device).synchronize()
+
+    def _put_chunk(self, key: str, rows: list[MemoryRows | None], offset: int) -> None:
+        staging = self._staging
+        assert staging is not None and self._backend is not None
+        self._sync_staging()
+        for layer, source in enumerate(rows):
+            assert source is not None
+            part = source.slice(offset, offset + staging.shape[3])
+            for dst, src in zip(staging[layer], (part.key, part.value), strict=True):
+                if src.shape != dst.shape or src.dtype != dst.dtype:
+                    raise ValueError("WorldKV UMBP requires uniform layer shapes and dtype")
+                dst.copy_(src)
+        self._sync_staging()
+        self._backend.put_tensor(key, staging)
+
+    def _get_chunk(self, key: str) -> torch.Tensor:
+        assert self._staging is not None and self._backend is not None
+        self._sync_staging()
+        self._backend.get_tensor(key, self._staging)
+        return self._staging
+
+    def _window_tokens(self) -> int:
+        return min(self.next_frame, self.config.window_frames - self.config.retrieval_frames) * self.tokens_per_frame
+
+    def snapshot_window(self, prefix: str, keys: list[str]) -> None:
+        assert self._staging is not None and self.can_park
+        for offset in range(0, self._window_tokens(), self._staging.shape[3]):
+            key = f"{prefix}/window/{offset}"
+            self._put_chunk(key, self.history, offset)
+            keys.append(key)
+
+    def restore_window(self, prefix: str) -> None:
+        staging = self._staging
+        assert staging is not None
+        tokens = self._window_tokens()
+        if not tokens:
+            return
+        # Build an independent window. The next get overwrites the entire staging buffer.
+        shape = (1, tokens, *staging.shape[-2:])
+        history = [MemoryRows(staging.new_empty(shape), staging.new_empty(shape)) for _ in range(self.num_layers)]
+        for offset in range(0, tokens, staging.shape[3]):
+            self._get_chunk(f"{prefix}/window/{offset}")
+            for layer, rows in enumerate(history):
+                part = rows.slice(offset, offset + staging.shape[3])
+                part.key.copy_(staging[layer, 0])
+                part.value.copy_(staging[layer, 1])
+        self._sync_staging()
+        self.history = history
+
     def _retrieved_rows(self, layer: int, device: torch.device) -> tuple[MemoryRows, ...]:
         if layer not in self._device_retrieved:
             rows = []
@@ -583,6 +678,13 @@ class WorldKV:
                 if resident is not None and resident.key.device == device:
                     rows.append(resident)
                     continue
+                if chunk.umbp_key is not None:
+                    # The single selected chunk stays borrowed through all denoising forwards.
+                    assert len(self._retrieved) == 1
+                    staging = self._get_chunk(chunk.umbp_key)
+                    for i in range(self.num_layers):
+                        self._device_retrieved[i] = (MemoryRows(staging[i, 0], staging[i, 1]),)
+                    return self._device_retrieved[layer]
                 if chunk.ready is not None:
                     if device.type == "cuda":
                         torch.accelerator.current_stream(device).wait_event(chunk.ready)
@@ -685,7 +787,7 @@ class WorldKV:
         selected = []
         for index in ranked:
             chunk = candidates[index]
-            cost = max(rows.tokens for rows in chunk.layers)
+            cost = chunk.tokens
             if cost <= budget:
                 selected.append(chunk)
                 budget -= cost
@@ -825,6 +927,24 @@ class WorldKV:
         if not self.config.retrieval_frames or self.next_frame < self.config.sink_frames:
             return dict(self.bank), 0
         assert self.pose is not None
+        if self._backend is not None:
+            assert self._staging is not None
+            key = f"{self._prefix}/{self.next_frame}"
+            chunk = BankChunk(
+                self.next_frame,
+                self._frames,
+                self.pose.clone(),
+                (),
+                frame_poses=self._frame_poses,
+                umbp_key=key,
+                kv_bytes=self._staging.nbytes,
+                tokens=self._staging.shape[3],
+            )
+            # Plan FIFO before writing. A failed put leaves the old bank intact.
+            result = self._bank_with_chunk(chunk)
+            assert replacement[0] is not None
+            self._put_chunk(key, replacement, replacement[0].tokens - chunk.tokens)
+            return result
         # forward checks that all layers succeeded before publication. A shape
         # fallback discards staged storage, and copy failures abort the forward.
         if self._staged_bank is not None:
@@ -934,7 +1054,10 @@ class WorldKV:
                     self._retained(i, self._pending.pop(i)) for i in range(self.num_layers)
                 ]
                 bank, evicted = self._publish_bank(replacement)
+                previous_bank = self.bank
                 self.history, self.bank = replacement, bank
+                if evicted and self._backend is not None:
+                    self._backend.drop([c.umbp_key for i, c in previous_bank.items() if i not in bank and c.umbp_key])
                 self.next_frame += frames
                 self.pose = None
                 if evicted and not self.evicted_chunks:
@@ -1157,6 +1280,10 @@ class WorldKV:
         self.history = [None] * self.num_layers
         self._pending.clear()
         self._seen.clear()
+        if self._backend is not None:
+            self._backend.drop([c.umbp_key for c in self.bank.values() if c.umbp_key])
+            self._backend = None
+            self._staging = None
         self.bank.clear()
         self.pose = None
         self._frame_poses = None
