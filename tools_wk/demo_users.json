@@ -314,13 +314,6 @@
       "seed": 42,
       "actions": "G16",
       "prompt": "A whitewashed cliffside walkway in Oia, Santorini on a clear summer day: white walls and stone paving, terraces with blue umbrellas, and the deep blue Aegean Sea with the caldera cliffs on the horizon. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
-    },
-    {
-      "id": "H",
-      "image": "/demo/scenes/forbidden.jpg",
-      "seed": 42,
-      "actions": "G16",
-      "prompt": "A courtyard of the Forbidden City in Beijing on a hazy summer day: a bronze dragon-headed tortoise on a carved white marble balustrade, red palace halls with golden glazed-tile roofs around a wide stone-paved square. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
     }
   ]
 }
