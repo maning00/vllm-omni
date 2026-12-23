@@ -273,45 +273,54 @@
     },
     {
       "id": "B",
-      "image": "/data/repo/examples/01/image.jpg",
-      "prompt": "Stonehenge on a misty, overcast day: the ancient standing stones stand in serene stillness on open grassland. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "image": "/demo/scenes/monument.jpg",
+      "prompt": "Monument Valley on a clear day: tall red sandstone buttes and mesas rise over a desert of orange earth, low shrubs and dry washes under a deep blue sky. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
       "seed": 42,
-      "actions": "G16"
+      "actions": "G16",
+      "umbp": "/demo/runs/screen-197091/monument/A"
     },
     {
       "id": "C",
       "image": "/data/repo/examples/03/image.jpg",
       "prompt": "A lone leafy tree stands in a clear blue lake, with rugged mountains, distant snowcapped peaks and white clouds reflected in the water. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
       "seed": 42,
-      "actions": "G16"
+      "actions": "G16",
+      "umbp": "/demo/runs/pair-umbp-7-196825/C",
+      "nostore": "/demo/runs/pair-nostore-7-196825/C"
     },
     {
       "id": "D",
       "image": "/data/wk_scenes/04/image.jpg",
       "prompt": "The Great Wall of China on a sunny autumn day: a stone walkway between crenellated brick battlements winds over hills covered in golden-brown trees toward stone watchtowers under a clear blue sky. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
       "seed": 42,
-      "actions": "G16"
+      "actions": "G16",
+      "umbp": "/demo/runs/pair-umbp-7-196825/D",
+      "nostore": "/demo/runs/pair-nostore-7-196825/D"
     },
     {
       "id": "E",
-      "image": "/demo/scenes/kyoto.jpg",
+      "image": "/demo/scenes/hallstatt.jpg",
       "seed": 42,
       "actions": "G16",
-      "prompt": "A quiet traditional street in Kyoto's Gion district in warm late-afternoon light: two-storey dark wooden machiya townhouses with latticed windows and lanterns, a stone-paved road, utility poles and overhead wires. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+      "prompt": "Hallstatt on a cold winter morning: snow-covered roofs of an alpine village beside a dark calm lake, with steep snowy mountains and low clouds. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "umbp": "/demo/runs/screen-197091/hallstatt/A"
     },
     {
       "id": "F",
-      "image": "/demo/scenes/venice.jpg",
+      "image": "/demo/scenes/incaruins.jpg",
       "seed": 42,
       "actions": "G16",
-      "prompt": "Campo San Stae in Venice on a clear morning: a wide stone-paved square beside the Grand Canal, a white marble palazzo and church facade, iron lamp posts and colourful historic buildings lining the canal under a blue sky. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+      "prompt": "The stone ruins of Machu Picchu on a sunny day: grey granite walls with small windows and grass terraces, with steep green mountains behind. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "umbp": "/demo/runs/screen-197091/incaruins/A"
     },
     {
       "id": "G",
       "image": "/demo/scenes/santorini.jpg",
       "seed": 42,
       "actions": "G16",
-      "prompt": "A whitewashed cliffside walkway in Oia, Santorini on a clear summer day: white walls and stone paving, terraces with blue umbrellas, and the deep blue Aegean Sea with the caldera cliffs on the horizon. Nothing in the scene moves; the camera moves only in response to the user's look and movement input."
+      "prompt": "A whitewashed cliffside walkway in Oia, Santorini on a clear summer day: white walls and stone paving, terraces with blue umbrellas, and the deep blue Aegean Sea with the caldera cliffs on the horizon. Nothing in the scene moves; the camera moves only in response to the user's look and movement input.",
+      "umbp": "/demo/runs/pair-umbp-7-196825/G",
+      "nostore": "/demo/runs/pair-nostore-7-196825/G"
     }
   ]
 }

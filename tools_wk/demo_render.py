@@ -195,7 +195,7 @@ def label(draw, x, y, text, size, color=WHITE, anchor="lm", width=None):
 
 
 def photo_source(script):
-    """Wikimedia Commons entry (CC BY-SA, needs attribution), or None for LingBot-World's own examples."""
+    """Wikimedia Commons entry (CC BY or CC BY-SA, needs attribution), or None for LingBot-World's own examples."""
     path = Path(script.get("source_image") or script["image"])
     return json.loads(Path("/demo/scenes/sources.json").read_text())[path.stem] if path.parent.name == "scenes" else None
 
