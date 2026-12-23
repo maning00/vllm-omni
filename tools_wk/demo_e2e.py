@@ -29,19 +29,21 @@ RECIPE = {
 def deploy_config(mode: str, n: int, normal_pages: bool) -> dict:
     kv = {"gpu_memory_fraction": 0.6, "warmup_cudagraph": False}
     model = {"ar_diffusion_height": 480, "ar_diffusion_width": 832, "ar_diffusion_kv_config": kv}
+    if mode != "none":
+        # nostore: the same WorldKV pipeline and window, but no KV outside the GPU (nothing banked, retrieved or parked).
+        model["worldkv"] = {"window_frames": 18, "sink_frames": 9, "reuse_attention_kv": True}
     if mode == "umbp":
-        model["worldkv"] = {
-            "storage": "umbp",
-            "window_frames": 18,
-            "sink_frames": 9,
-            "retrieval_frames": 3,
-            "bank_bytes": 72 * GIB,
-            "world_keep_ratio": 1.0,
-            "reuse_attention_kv": True,
-            "prefetch_kv": False,
-            "prefetch_bank_allocation": False,
-            "layerwise_bank_copy": False,
-        }
+        model["worldkv"].update(
+            {
+                "storage": "umbp",
+                "retrieval_frames": 3,
+                "bank_bytes": 72 * GIB,
+                "world_keep_ratio": 1.0,
+                "prefetch_kv": False,
+                "prefetch_bank_allocation": False,
+                "layerwise_bank_copy": False,
+            }
+        )
         kv["session_park"] = {
             "enabled": True,
             "backend": "umbp",
@@ -283,7 +285,8 @@ def decode(out: Path, report: dict) -> None:
 
 async def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("umbp", "none"), required=True)
+    parser.add_argument("--mode", choices=("umbp", "nostore", "none"), required=True,
+                        help="umbp / nostore: the same WorldKV pipeline with / without a KV store; none: native LingBot")
     parser.add_argument("--users", type=Path, default=Path(__file__).with_name("demo_users.json"))
     parser.add_argument("--limit", type=int, help="Use the first N users (1 for smoke)")
     parser.add_argument("--normal-pages", action="store_true")
