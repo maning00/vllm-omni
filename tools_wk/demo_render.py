@@ -16,16 +16,21 @@ from functools import cache, lru_cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 
 FPS = 16
 CHUNKS = 34
 FRAMES = 9 + 12 * (CHUNKS - 1)
-SIZE = (1664, 608)
-TITLES = {"umbp": "KV store in UMBP (WorldKV + session park)", "none": "No KV store (native LingBot)"}
+SIZE = (1664, 720)
+TITLES = {"umbp": "With KV store (UMBP)", "nostore": "Without KV store"}
 BG, PANEL, WHITE, MUTED = "#0b1220", "#142238", "#f4f8ff", "#afc2da"
 MINT, AMBER, BLUE = "#65efd0", "#ffca73", "#85bdff"
-ACCENT = {"umbp": MINT, "none": AMBER}
+ACCENT = {"umbp": MINT, "nostore": AMBER}
+
+
+def leading_identical_chunks(left, right, user):
+    a, b = ([e["digest"] for e in events if e["user"] == user and not e["replay"]] for events in (left, right))
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
 
 def chunk_of(frame):
@@ -50,10 +55,7 @@ def phase(chunk):
 class State:
     user: str
     action: str
-    new: int
-    replayed: int
-    parked: int
-    restored: int
+    replay: int = 0
 
 
 class Timeline:
@@ -71,29 +73,29 @@ class Timeline:
         self.frames = {u: [] for u in self.users}
         self.ends = []
         self.states = []
-        self.pause = (0, 0)
+        self.finished = {}
         self.events = report["events"]
         self.build(report["events"])
 
     def build(self, events):
         t = raw = 0.0
-        new = replayed = parked = restored = pos = 0
-        rounds = {}
+        pos = 0
 
-        def until(end, action):
+        def until(end, action, replay=0):
             nonlocal t
             if end > t:
-                self.states.append(State(user, action, new, replayed, parked, restored))
+                self.states.append(State(user, action, replay))
                 self.ends.append(end)
                 t = end
 
         for turn in self.schedule:
             user, rnd = turn["user"], turn["round"]
-            rounds.setdefault(rnd, t)
+            if user == "A" and turn["first"] == 21:
+                self.pause = (away_start, t)
             start = t
             reset = turn.get("reset_s", 0)
             raw += reset
-            until(t + reset, "Resetting session")
+            until(t + reset, "Preparing to replay old chunks")
             first, count = turn["first"], turn["replayed"]
             for i in range(count + turn["new"]):
                 e = events[pos]
@@ -109,30 +111,27 @@ class Timeline:
                     end = max(end, start + turn["first_new_chunk_s"])
                 # The runner parks the victim, then restores the incoming session inside this tick.
                 if e.get("parked"):
-                    until(min(end, t + e["park_s"]), f"Parking {e['parked']} in UMBP")
-                    parked += 1
+                    until(min(end, t + e["park_s"]), f"Moving user {e['parked']}'s KV to UMBP")
                 if e.get("restored"):
-                    until(min(end, t + e["restore_s"]), "Restoring from UMBP")
-                    restored += 1
+                    until(min(end, t + e["restore_s"]), f"Restoring {user}'s KV from UMBP")
                 if e["replay"]:
-                    until(end, f"Replaying history {i + 1} / {count}")
-                    replayed += 1
+                    until(end, f"Replaying old chunk {i + 1} of {count}, no new video yet", i + 1)
                     continue
-                until(end, f"Generating chunk {chunk}")
-                new += 1
+                until(end, f"Generating chunk {chunk + 1} of {CHUNKS}")
+                if chunk == CHUNKS - 1:
+                    self.finished[user] = end
                 times = self.frames[user]
                 if len(times) != (0 if chunk == 0 else 9 + 12 * (chunk - 1)):
                     raise ValueError(f"unexpected chunk {chunk} for {user}")
                 # A stall consumes no future playback time. Never skip ahead after waiting.
                 play = max(end, times[-1] + 1 / FPS) if times else end
                 times.extend(play + j / FPS for j in range(9 if chunk == 0 else 12))
-            until(start + turn["seconds"], "Saving chunk")
+            until(start + turn["seconds"], "Saving the new chunk")
+            if user == "A" and first + turn["new"] == 21:
+                away_start = t
 
         if pos != len(events) or not self.frames or any(len(v) != FRAMES for v in self.frames.values()):
             raise ValueError("incomplete G16 schedule or events")
-        if 7 in rounds and 10 in rounds and not any(s["user"] == "A" and 7 <= s["round"] < 10 for s in self.schedule):
-            self.pause = (rounds[7], rounds[10])
-        self.states.append(State("", "Complete", new, replayed, parked, restored))
         wall = self.summary["main_wall_s"]
         self.duration = max(wall, t, max(v[-1] + 1 / FPS for v in self.frames.values()))
         print(
@@ -141,27 +140,30 @@ class Timeline:
         if abs(wall - raw) > max(1, wall * 0.01):
             print(f"Warning: {self.arm} tick total differs from main_wall_s by more than expected")
 
-    def state(self, t):
-        return self.states[bisect_right(self.ends, t)]
-
-    def playback(self, user, t):
-        times = self.frames[user]
-        frame = bisect_right(times, t) - 1
-        if frame >= 0 and t < times[frame] + 1 / FPS:
-            return frame, "", WHITE
-        if frame == FRAMES - 1:
-            return frame, "Complete", MINT
+    def playback(self, user, t, previous):
+        frame = bisect_right(self.frames[user], t) - 1
+        # "live" keeps the picture bright: new frames are on screen, or this user's next chunk is being generated.
+        live = frame > previous
+        if t >= self.finished[user]:
+            minutes, seconds = divmod(round(self.finished[user]), 60)
+            return frame, True, f"Finished at {minutes:02d}:{seconds:02d}", 0
         if user == "A" and self.pause[0] <= t < self.pause[1]:
-            return frame, "Paused", BLUE
-        state = self.state(t)
+            return frame, live, "User A is away", 0
+        i = bisect_right(self.ends, t)
+        state = self.states[i]
         if state.user != user:
-            return frame, "Waiting for GPU", MUTED
-        return frame, state.action, AMBER if state.action.startswith("Replay") else MINT
+            return frame, live, f"Waiting for its turn: GPU is serving user {state.user}", 0
+        if state.action.startswith(("Generating", "Saving")):
+            live = True
+        replay = 0
+        if state.replay:
+            replay = state.replay - (self.ends[i] - t) / (self.ends[i] - self.ends[i - 1])
+        return frame, live, state.action, replay
 
     def waits(self):
         users = {u: [] for u in self.users}
         values = []
-        # Count only returns after an eviction: UMBP restores the session, native replays its history.
+        # Count only returns after an eviction: UMBP restores the session, nostore replays its history.
         # Turns where the user stayed resident (the tail, once everyone else finished) are excluded.
         restored = {(e["user"], e["round"], e["chunk"]) for e in self.events if e.get("restored")}
         for turn in self.schedule:
@@ -188,17 +190,16 @@ def label(draw, x, y, text, size, color=WHITE, anchor="lm", width=None):
     draw.text((x, y), text, font=face(size), fill=color, anchor=anchor)
 
 
-def credits(runs, users):
+def credits(runs, user):
     sources = {}
     examples = False
     for run in runs:
-        for u in users:
-            script = run.users[u]
-            path = Path(script.get("source_image") or script["image"])
-            if str(path).startswith(("/data/repo/examples/", "/data/wk_scenes/04/")):
-                examples = True
-            else:
-                sources[path.stem] = None
+        script = run.users[user]
+        path = Path(script.get("source_image") or script["image"])
+        if str(path).startswith(("/data/repo/examples/", "/data/wk_scenes/04/")):
+            examples = True
+        else:
+            sources[path.stem] = None
     if sources:
         catalog = json.loads(Path("/demo/scenes/sources.json").read_text())
         sources = {key: catalog[key] for key in sources}
@@ -206,10 +207,10 @@ def credits(runs, users):
     draw = ImageDraw.Draw(image)
     label(draw, 54, 54, "Scene credits", 34, MINT)
     n = len(runs[0].users)
-    resident = ", ".join(
-        f"{'WorldKV + UMBP' if run.arm == 'umbp' else 'native'} {run.summary['resident_capacity']}" for run in runs
-    )
-    label(draw, 54, 110, f"LingBot-World 14B, 480p, one MI355X GPU; {n} users share the GPU; resident sessions: {resident}", 24)
+    left, right = (run.summary["resident_capacity"] for run in runs)
+    resident = str(left) if left == right else f"{TITLES['umbp']} {left}, {TITLES['nostore']} {right}"
+    label(draw, 54, 110, f"LingBot-World 14B, 480p, one MI355X GPU   /   {n} users   /   Resident sessions {resident}",
+          24, width=1556)
     y = 176
     if examples:
         label(draw, 54, y, "LingBot-World examples", 24)
@@ -232,14 +233,15 @@ def header(draw, x, arm, line, highlight=False):
 
 
 def consistency(runs, videos, user):
+    identical = leading_identical_chunks(runs[0].events, runs[1].events, user)
     refs = {}
     for f in range(FRAMES):
         canvas = Image.new("RGB", SIZE, BG)
         draw = ImageDraw.Draw(canvas)
         c = chunk_of(f)
         for x, run in zip((0, 832), runs):
-            frame = videos[run.arm, user](f)
-            header(draw, x, run.arm, f"User {user}    /    Chunk {c:02d}    /    {phase(c)}", c >= 31)
+            frame = videos[run.arm](f)
+            header(draw, x, run.arm, f"User {user}    /    Chunk {c + 1} of {CHUNKS}    /    {phase(c)}", c >= 31)
             canvas.paste(frame, (x, 80))
             if f == 9 + 12 * 14 - 1:
                 refs[run.arm] = frame.resize((260, 150))
@@ -247,8 +249,14 @@ def consistency(runs, videos, user):
                 left = x + 556
                 draw.rectangle((left - 2, 94, left + 261, 278), BG, outline=ACCENT[run.arm], width=2)
                 canvas.paste(refs[run.arm], (left, 96))
-                label(draw, left + 130, 261, "this arm's first visit (chunk 14)", 17, WHITE, "mm", width=250)
-        label(draw, 832, 584, "Frames aligned by generation progress, not wall-clock time", 19, MUTED, "mm")
+                label(draw, left + 130, 261, "first visit to A", 17, WHITE, "mm", width=250)
+        if c < identical:
+            label(draw, 832, 620, "Both runs are identical up to here (same seed, same pipeline)", 29, WHITE, "mm")
+        else:
+            label(draw, 416, 620, "Reads the KV of this view back from UMBP", 26, WHITE, "mm", width=792)
+            label(draw, 1248, 620, "This view has left the GPU window; nothing to read back",
+                  26, WHITE, "mm", width=792)
+        label(draw, 832, 686, "Frames aligned by generation progress, not wall-clock time", 19, MUTED, "mm")
         yield canvas
 
 
@@ -257,28 +265,10 @@ def clock(t, speed):
     return f"{int(minutes):02d}:{seconds:04.1f}   /   {speed:g}×"
 
 
-def panel(draw, run, t, speed):
-    state = run.state(t)
-    color = ACCENT[run.arm]
-    draw.rectangle((1248, 304, 1663, 607), PANEL)
-    label(draw, 1266, 336, "WALL CLOCK", 16, color)
-    label(draw, 1644, 336, clock(t, speed), 24, WHITE, "rm")
-    label(draw, 1266, 370, TITLES[run.arm], 16, MUTED, width=378)
-    label(draw, 1266, 396, f"GPU   /   {state.user or 'Idle'}", 23, color)
-    label(draw, 1266, 430, state.action, 21)
-    label(draw, 1266, 504, f"New chunks      {state.new} / {len(run.users) * CHUNKS}", 21)
-    detail = (
-        f"Parked   {state.parked}     Restored   {state.restored}"
-        if run.arm == "umbp"
-        else f"Replayed chunks      {state.replayed}"
-    )
-    label(draw, 1266, 552, detail, 21)
-
-
 def wallclock_times(runs, speed, speed_after):
     """Wall-clock sample times: `speed` until the first arm finishes, then `speed_after` (if given)."""
     duration = max(run.duration for run in runs)
-    switch = min(run.duration for run in runs) if speed_after and len(runs) > 1 else duration
+    switch = min(run.duration for run in runs) if speed_after else duration
     t = 0.0
     while t < duration:
         current = speed if t < switch else speed_after
@@ -287,50 +277,49 @@ def wallclock_times(runs, speed, speed_after):
     yield duration, speed_after or speed
 
 
-def wallclock(runs, videos, users, speed, grid, speed_after=None):
+def wallclock(runs, videos, user, speed, speed_after=None):
+    previous = {run.arm: -1 for run in runs}
     for t, current in wallclock_times(runs, speed, speed_after):
-        speed_now = current
         canvas = Image.new("RGB", SIZE, BG)
         draw = ImageDraw.Draw(canvas)
-        for i, run in enumerate(runs):
-            for j, user in enumerate(users):
-                f, status, color = run.playback(user, t)
-                chunk = f"Chunk {chunk_of(f):02d}" if f >= 0 else "No frames yet"
-                if grid:
-                    x, y = j % 4 * 416, j // 4 * 304 + 64
-                    label(draw, x + 14, y - 32, f"User {user}", 23, ACCENT[run.arm])
-                    label(draw, x + 400, y - 32, chunk, 18, MUTED, "rm")
-                else:
-                    x, y = i * 832, 80
-                    header(draw, x, run.arm, f"User {user}    /    {chunk}")
-                    label(draw, x + 810, 60, clock(min(t, run.duration), speed_now), 22, WHITE, "rm")
-                if f >= 0:
-                    canvas.paste(videos[run.arm, user](f), (x, y))
-                else:
-                    draw.rectangle((x, y, x + (415 if grid else 831), y + (239 if grid else 479)), PANEL)
-                if status:
-                    size = 19 if grid else 26
-                    bottom = y + (228 if grid else 460)
-                    w = draw.textlength(status, font=face(size))
-                    draw.rounded_rectangle((x + 12, bottom - size - 16, x + 36 + w, bottom), 7, BG)
-                    label(draw, x + 24, bottom - size / 2 - 8, status, size, color)
-        if grid:
-            panel(draw, runs[0], t, speed_now)
-        else:
-            note = "" if speed_now == speed else "    (sped up after the left run finished)"
-            label(draw, 832, 584, f"Wall clock    /    {clock(t, speed_now)}{note}", 20, MUTED, "mm")
+        for x, run in zip((0, 832), runs):
+            f, live, status, replay = run.playback(user, t, previous[run.arm])
+            previous[run.arm] = f
+            header(draw, x, run.arm, f"User {user}")
+            label(draw, x + 812, 60, clock(min(t, run.duration), current), 22, WHITE, "rm")
+            if f < 0:
+                draw.rectangle((x, 80, x + 831, 559), PANEL)
+                label(draw, x + 416, 320, "No frames yet", 26, MUTED, "mm")
+            else:
+                frame = videos[run.arm](f)
+                if not live:
+                    frame = ImageEnhance.Brightness(frame).enhance(0.45)
+                canvas.paste(frame, (x, 80))
+                if not live:
+                    label(draw, x + 20, 531, "last frame", 23)
+
+            label(draw, x + 20, 600, status, 30, AMBER if replay else WHITE, width=792)
+            done = chunk_of(f) + 1 if f >= 0 else 0
+            label(draw, x + 812, 649, f"{done} / {CHUNKS} chunks", 21, WHITE, "rm")
+            bar = x + 20
+            draw.rectangle((bar, 641, bar + 590, 657), PANEL)
+            if done:
+                draw.rectangle((bar, 641, bar + 590 * done / CHUNKS, 657), BLUE)
+            if replay:
+                draw.rectangle((bar, 641, bar + 590 * replay / CHUNKS, 657), AMBER)
+        note = "" if current == speed else "    (sped up after the left run finished)"
+        label(draw, 832, 691, f"Wall clock    /    {clock(t, current)}{note}", 20, MUTED, "mm")
         yield canvas
 
 
-def open_video(stack, path, grid):
+def open_video(stack, path):
     import imageio.v2 as imageio
 
-    # The grid keeps seven readers open. Bound per-reader threads and only retain the held frame.
     reader = stack.enter_context(
         imageio.get_reader(
             str(path),
             "ffmpeg",
-            size=(416, 240) if grid else (832, 480),
+            size=(832, 480),
             input_params=["-threads", "2"],
             output_params=["-threads", "1"],
         )
@@ -343,9 +332,8 @@ def open_video(stack, path, grid):
     return frame_at
 
 
-def render(path, kind, runs, users, speed, speed_after=None):
-    grid = kind == "grid"
-    paths = {(run.arm, u): run.root / u / "video.mp4" for run in runs for u in users}
+def render(path, kind, runs, user, speed, speed_after=None):
+    paths = {run.arm: run.root / user / "video.mp4" for run in runs}
     missing = [str(p) for p in paths.values() if not p.is_file()]
     if missing:
         print(f"Skipping {path.name}, missing {', '.join(missing)}")
@@ -356,13 +344,13 @@ def render(path, kind, runs, users, speed, speed_after=None):
     print(f"Rendering {path}", flush=True)
     tmp = path.with_suffix(".part.mp4")
     try:
-        card = credits(runs, users)
+        card = credits(runs, user)
         with ExitStack() as stack:
-            videos = {key: open_video(stack, p, grid) for key, p in paths.items()}
+            videos = {key: open_video(stack, p) for key, p in paths.items()}
             frames = (
-                consistency(runs, videos, users[0])
+                consistency(runs, videos, user)
                 if kind == "consistency"
-                else wallclock(runs, videos, users, speed, grid, speed_after)
+                else wallclock(runs, videos, user, speed, speed_after)
             )
             with imageio.get_writer(
                 str(tmp), fps=FPS, codec="libx264", quality=8, output_params=["-preset", "veryfast"]
@@ -381,19 +369,19 @@ def render(path, kind, runs, users, speed, speed_after=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--umbp", type=Path, required=True)
-    parser.add_argument("--none", type=Path, required=True)
+    parser.add_argument("--nostore", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--user", default="A")
     parser.add_argument("--speed", type=float, default=8)
     parser.add_argument("--speed-after", type=float, help="wall-clock speed after the faster arm finishes")
-    parser.add_argument("--only", choices=("consistency", "wallclock", "grid", "waits"))
+    parser.add_argument("--only", choices=("consistency", "wallclock", "waits"))
     args = parser.parse_args()
     if not math.isfinite(args.speed) or args.speed <= 0:
         parser.error("--speed must be finite and positive")
     sys.path.insert(0, "/data/wk_runs")
     args.out.mkdir(parents=True, exist_ok=True)
     runs = []
-    for arm, root in (("umbp", args.umbp), ("none", args.none)):
+    for arm, root in (("umbp", args.umbp), ("nostore", args.nostore)):
         try:
             runs.append(Timeline(root, arm))
         except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
@@ -411,13 +399,7 @@ def main():
         else:
             for kind, name in (("consistency", f"{args.user}-consistency"), ("wallclock", f"wallclock-{args.user}")):
                 if args.only in (None, kind):
-                    render(args.out / f"{name}.mp4", kind, runs, [args.user], args.speed, args.speed_after)
-    if args.only in (None, "grid"):
-        for run in runs:
-            users = list(run.users)[:7]
-            if len(run.users) > 7:
-                print(f"{run.arm}: showing first 7 users, panel counts all {len(run.users)} users")
-            render(args.out / f"wallclock-grid-{run.arm}.mp4", "grid", [run], users, args.speed)
+                    render(args.out / f"{name}.mp4", kind, runs, args.user, args.speed, args.speed_after)
 
 
 if __name__ == "__main__":

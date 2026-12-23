@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Evidence 06 charts (PIL only): return waits per user and a breakdown of the median return in each arm.
+"""Plot waits after eviction and the shared GPU timeline for the two G16 runs.
 
-usage: python3 demo_chart.py <umbp run dir> <none run dir> <out dir>
-Writes wait-chart.png (user A highlighted, other users faint) and wait-breakdown.png.
-Only returns after an eviction count (UMBP restores the session, native replays its history).
-Palette: dataviz reference categorical slots 1-2 (light) plus lighter steps of the same hues for the other users;
-text in text inks; one y-axis from 0.
+Usage: python3 demo_chart.py <umbp run dir> <nostore run dir> <out dir>
+Writes wait-chart.png, wait-breakdown.png and timeline.png.
 """
 
 import json
 import sys
+from itertools import islice
 from pathlib import Path
+from statistics import median
 
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, "/data/wk_runs")
 from wk_videos import font  # noqa: E402
 
-ARMS = {"umbp": ("#257de0", "#b9d4f5", "KV store in UMBP"), "none": ("#f47230", "#fbcdb5", "No KV store (native)")}
+ARMS = {
+    "umbp": ("#257de0", "#b9d4f5", "With KV store (UMBP)"),
+    "nostore": ("#f47230", "#fbcdb5", "Without KV store"),
+}
 TEXT, MUTED, GRID, SURFACE, NEUTRAL = "#191919", "#666666", "#e6e6e6", "#ffffff", "#b5b5b5"
 
 
@@ -74,7 +76,7 @@ def wait_chart(data, out: Path) -> None:
         for x, y in pts:
             d.ellipse((x - 8, y - 8, x + 8, y + 8), fill=color, outline=SURFACE, width=3)
         back = next(t for t in returns["A"] if t["first"] == 21)
-        d.text((px(21) + 16, py(back["first_new_chunk_s"]) + (10 if arm == "none" else -30)),
+        d.text((px(21) + 16, py(back["first_new_chunk_s"]) + (10 if arm == "nostore" else -30)),
                f"A after 3 idle rounds: {back['first_new_chunk_s']:.1f} s", fill=TEXT, font=font(18))
     for i, (arm, (color, faint, name)) in enumerate(ARMS.items()):
         ly = T + 10 + i * 110
@@ -88,8 +90,8 @@ def wait_chart(data, out: Path) -> None:
 def breakdown_chart(data, out: Path) -> None:
     W, H, L, R = 1600, 520, 330, 80
     umbp_t, _, umbp_first = median_return(*data["umbp"])
-    none_t, replay_s, none_first = median_return(*data["none"])
-    xmax = 10 * (int(none_t["first_new_chunk_s"] // 10) + 1)
+    nostore_t, replay_s, _ = median_return(*data["nostore"])
+    xmax = 10 * (int(nostore_t["first_new_chunk_s"] // 10) + 1)
     px = lambda x: L + x / xmax * (W - L - R)  # noqa: E731
     img = Image.new("RGB", (W, H), SURFACE)
     d = ImageDraw.Draw(img)
@@ -97,12 +99,13 @@ def breakdown_chart(data, out: Path) -> None:
            font=font(28))
     park, restore = umbp_first["park_s"], umbp_first["restore_s"]
     rows = [
-        ("umbp", f"KV store in UMBP\nuser {umbp_t['user']}, chunk {umbp_t['first']}", umbp_t["first_new_chunk_s"],
+        ("umbp", f"{ARMS['umbp'][2]}\nuser {umbp_t['user']}, chunk {umbp_t['first']}", umbp_t["first_new_chunk_s"],
          [(park, "park previous user"), (restore, "restore from UMBP"),
           (umbp_t["first_new_chunk_s"] - park - restore, "generate first chunk + overhead")]),
-        ("none", f"No KV store (native)\nuser {none_t['user']}, chunk {none_t['first']}", none_t["first_new_chunk_s"],
-         [(replay_s, f"replay {none_t['replayed']} chunks of history"),
-          (none_t["first_new_chunk_s"] - replay_s, "generate first chunk + overhead")]),
+        ("nostore", f"{ARMS['nostore'][2]}\nuser {nostore_t['user']}, chunk {nostore_t['first']}",
+         nostore_t["first_new_chunk_s"],
+         [(replay_s, f"replay {nostore_t['replayed']} chunks of history"),
+          (nostore_t["first_new_chunk_s"] - replay_s, "generate first chunk + overhead")]),
     ]
     for x in range(0, xmax + 1, 5):
         d.line((px(x), 130, px(x), 430), fill=GRID, width=1)
@@ -123,12 +126,84 @@ def breakdown_chart(data, out: Path) -> None:
     img.save(out)
 
 
+def timeline(data, out: Path) -> None:
+    left, right = 100, 1540
+    duration = max(report["summary"]["main_wall_s"] for report, _ in data.values())
+    px = lambda t: left + round(t / duration * (right - left))  # noqa: E731
+    img = Image.new("RGB", (1600, 900), SURFACE)
+    d = ImageDraw.Draw(img)
+    d.text((left, 48), "Who uses the GPU when", fill=TEXT, font=font(32), anchor="lm")
+    blue, orange = ARMS["umbp"][0], ARMS["nostore"][0]
+    for x, color, label in [(940, blue, "New chunks"), (1180, orange, "Replayed old chunks")]:
+        d.rectangle((x, 39, x + 24, 57), fill=color)
+        d.text((x + 36, 48), label, fill=TEXT, font=font(21), anchor="lm")
+
+    transfers = []
+    for top, arm in ((166, "umbp"), (522, "nostore")):
+        report, _ = data[arm]
+        wall = report["summary"]["main_wall_s"]
+        title = ARMS[arm][2]
+        if arm == "nostore":
+            title += f"   /   {report['summary']['replayed_chunks']:,} chunks replayed"
+        d.text((left, top - 68), title, fill=TEXT, font=font(25), anchor="lm")
+        rows = {u: top + 36 * i for i, u in enumerate("ABCDEFG")}
+        for user, y in rows.items():
+            d.text((left - 22, y), user, fill=TEXT, font=font(20), anchor="rm")
+        for minute in range(0, int(duration / 60) + 1, 5):
+            x = px(60 * minute)
+            d.line((x, top - 16, x, rows["G"] + 16), fill=GRID)
+            if arm == "nostore":
+                d.text((x, rows["G"] + 36), str(minute), fill=MUTED, font=font(18), anchor="mm")
+
+        events = iter(report["events"])
+        turns = report["schedule"]
+        end = 0.0
+        for i, turn in enumerate(turns):
+            start = end
+            end += turn["seconds"]
+            user = turn["user"]
+            y = rows[user]
+            ticks = list(islice(events, turn["replayed"] + turn["new"]))
+            if arm == "umbp":
+                transfers.append(sum(e.get("park_s", 0) + e.get("restore_s", 0) for e in ticks))
+            # Snap narrow marks to a pixel and separate consecutive turns on the same row.
+            x1 = px(end)
+            if i + 1 < len(turns) and turns[i + 1]["user"] == user:
+                # The final one-chunk turn may round to zero width and borrow a pixel on the left.
+                x1 = min(x1, px(end + turns[i + 1]["seconds"]) - 1) - 1
+            x0 = min(px(start), x1 - 1)
+            if turn["replayed"]:
+                replay = sum(e["seconds"] for e in ticks if e["replay"])
+                split = min(px(start + turn["reset_s"] + replay), x1 - 1)
+                d.rectangle((x0, y - 10, split - 1, y + 10), fill=orange)
+                x0 = split
+            d.rectangle((x0, y - 10, x1 - 1, y + 10), fill=blue)
+            if user == "A" and turn["first"] + turn["new"] == 21:
+                away = px(end)
+            if user == "A" and turn["first"] == 21:
+                d.rectangle((away, y - 13, px(start) - 1, y + 13), outline=NEUTRAL)
+                d.text(((away + px(start)) / 2, y - 34), "A away", fill=MUTED, font=font(18), anchor="mm")
+        if abs(end - wall) > 1:
+            raise ValueError(f"{arm} turns total {end:.2f}s but main_wall_s is {wall:.2f}s")
+        minutes, seconds = divmod(round(wall), 60)
+        x = px(wall)
+        d.line((x, top - 16, x, rows["G"] + 16), fill=MUTED)
+        d.text((x + 12 if arm == "umbp" else x, top - 34), f"done at {minutes}:{seconds:02d}",
+               fill=TEXT, font=font(19), anchor="lm" if arm == "umbp" else "rm")
+
+    d.text(((left + right) / 2, 813), "Minutes elapsed", fill=TEXT, font=font(20), anchor="mm")
+    d.text((left, 859), f"Parking and restoring KV take a median of {median(transfers):.2f} s per turn, "
+           "too short to show at this scale.", fill=MUTED, font=font(19), anchor="lm")
+    img.save(out)
+
+
 def main() -> None:
-    data = {"umbp": load(Path(sys.argv[1])), "none": load(Path(sys.argv[2]))}
+    data = {"umbp": load(Path(sys.argv[1])), "nostore": load(Path(sys.argv[2]))}
     out = Path(sys.argv[3])
     out.mkdir(parents=True, exist_ok=True)
     wait_chart(data, out / "wait-chart.png")
     breakdown_chart(data, out / "wait-breakdown.png")
+    timeline(data, out / "timeline.png")
 
 
 if __name__ == "__main__":
