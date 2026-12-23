@@ -56,6 +56,10 @@ _FORCE_RETRIEVE = [
     (int(frames.split("-")[0]), int(frames.split("-")[1]), int(start))
     for frames, start in (item.split(":") for item in os.environ.get("WORLDKV_FORCE_RETRIEVE", "").split(",") if item)
 ]
+# Demo (evidence 06): before this latent frame WorldKV retrieves nothing and attends exactly like the native
+# window (sink + every recent frame it keeps), so the output matches native LingBot until the revisit starts.
+_retrieve_from_env = os.environ.get("WORLDKV_RETRIEVE_FROM")
+_RETRIEVE_FROM = int(_retrieve_from_env) if _retrieve_from_env is not None else None
 _ATTN_PROBE = os.environ.get("WORLDKV_ATTN_PROBE")
 _ATTN_PROBE_GRID = (
     tuple(map(int, os.environ.get("WORLDKV_ATTN_PROBE_GRID", "30x52").split("x"))) if _ATTN_PROBE else (30, 52)
@@ -740,8 +744,11 @@ class WorldKV:
     def bank_nbytes(self) -> int:
         return sum(chunk.nbytes for chunk in self.bank.values())
 
+    def _retrieval_active(self) -> bool:
+        return bool(self.config.retrieval_frames) and (_RETRIEVE_FROM is None or self.next_frame >= _RETRIEVE_FROM)
+
     def _retrieve(self, frames: int) -> tuple[BankChunk, ...]:
-        if not self.config.retrieval_frames:
+        if not self._retrieval_active():
             return ()
         if self.pose is None:
             raise ValueError("World retrieval requires an absolute camera pose for every chunk")
@@ -1212,13 +1219,11 @@ class WorldKV:
         # recent suffix. Its boundaries are known on the host, even for short
         # chunks. Avoid a GPU nonzero/scalar read and a gathered copy per layer.
         sink_count = min(self.config.sink_frames, self.next_frame) * self.tokens_per_frame
+        # Before retrieval starts, the retrieval slot holds recent frames instead (the native layout).
+        reserved = self.config.retrieval_frames if self._retrieval_active() else 0
         tail_start = max(
             self.config.sink_frames,
-            self.next_frame
-            + self._frames
-            - self.config.window_frames
-            + self.config.sink_frames
-            + self.config.retrieval_frames,
+            self.next_frame + self._frames - self.config.window_frames + self.config.sink_frames + reserved,
         )
         tail_count = min(
             previous.tokens - sink_count,

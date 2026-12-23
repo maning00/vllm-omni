@@ -21,6 +21,8 @@ RECIPE = {
     "WORLDKV_POSE_SCORE": "chunk",
     "WORLDKV_TIME_REMAP_FROM": "78",
     "WORLDKV_RETRIEVED_LOGIT_BIAS": "1.3862943611198906",
+    # Same frame as the time remap / boost: no retrieval before the turn back, so the first visit matches native.
+    "WORLDKV_RETRIEVE_FROM": "78",
 }
 
 
