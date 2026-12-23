@@ -287,6 +287,8 @@ async def main():
     parser.add_argument("--users", type=Path, default=Path(__file__).with_name("demo_users.json"))
     parser.add_argument("--limit", type=int, help="Use the first N users (1 for smoke)")
     parser.add_argument("--normal-pages", action="store_true")
+    parser.add_argument("--retrieve-from", type=int, default=int(RECIPE["WORLDKV_RETRIEVE_FROM"]),
+                        help="umbp mode: latent frame where retrieval starts (a large value = never retrieve)")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--decode-only", action="store_true")
@@ -319,6 +321,7 @@ async def main():
         os.environ.pop(name, None)
     if args.mode == "umbp":
         os.environ.update(RECIPE)
+        os.environ["WORLDKV_RETRIEVE_FROM"] = str(args.retrieve_from)
     from PIL import Image
 
     from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -342,7 +345,7 @@ async def main():
     report = {
         "mode": args.mode,
         "inputs": inputs,
-        "recipe": RECIPE if args.mode == "umbp" else {},
+        "recipe": {**RECIPE, "WORLDKV_RETRIEVE_FROM": str(args.retrieve_from)} if args.mode == "umbp" else {},
         "events": [],
         "schedule": [],
     }
