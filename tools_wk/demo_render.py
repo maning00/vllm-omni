@@ -72,6 +72,7 @@ class Timeline:
         self.ends = []
         self.states = []
         self.pause = (0, 0)
+        self.events = report["events"]
         self.build(report["events"])
 
     def build(self, events):
@@ -160,8 +161,11 @@ class Timeline:
     def waits(self):
         users = {u: [] for u in self.users}
         values = []
+        # Count only returns after an eviction: UMBP restores the session, native replays its history.
+        # Turns where the user stayed resident (the tail, once everyone else finished) are excluded.
+        restored = {(e["user"], e["round"], e["chunk"]) for e in self.events if e.get("restored")}
         for turn in self.schedule:
-            if turn["first"] > 0:  # Include consecutive turns once the other users have finished.
+            if turn["first"] > 0 and (turn["replayed"] or (turn["user"], turn["round"], turn["first"]) in restored):
                 users[turn["user"]].append({k: turn[k] for k in ("round", "first", "first_new_chunk_s", "replayed")})
                 values.append(turn["first_new_chunk_s"])
         median, p95 = np.percentile(values, [50, 95])
@@ -202,7 +206,10 @@ def credits(runs, users):
     draw = ImageDraw.Draw(image)
     label(draw, 54, 54, "Scene credits", 34, MINT)
     n = len(runs[0].users)
-    label(draw, 54, 110, f"LingBot-World 14B, 480p, one MI355X GPU; {n} users share the GPU, 1 resident session", 26)
+    resident = ", ".join(
+        f"{'WorldKV + UMBP' if run.arm == 'umbp' else 'native'} {run.summary['resident_capacity']}" for run in runs
+    )
+    label(draw, 54, 110, f"LingBot-World 14B, 480p, one MI355X GPU; {n} users share the GPU; resident sessions: {resident}", 24)
     y = 176
     if examples:
         label(draw, 54, y, "LingBot-World examples", 24)
@@ -240,7 +247,7 @@ def consistency(runs, videos, user):
                 left = x + 556
                 draw.rectangle((left - 2, 94, left + 261, 278), BG, outline=ACCENT[run.arm], width=2)
                 canvas.paste(refs[run.arm], (left, 96))
-                label(draw, left + 130, 261, "first visit (chunk 14)", 18, WHITE, "mm")
+                label(draw, left + 130, 261, "this arm's first visit (chunk 14)", 17, WHITE, "mm", width=250)
         label(draw, 832, 584, "Frames aligned by generation progress, not wall-clock time", 19, MUTED, "mm")
         yield canvas
 
@@ -268,10 +275,21 @@ def panel(draw, run, t, speed):
     label(draw, 1266, 552, detail, 21)
 
 
-def wallclock(runs, videos, users, speed, grid):
+def wallclock_times(runs, speed, speed_after):
+    """Wall-clock sample times: `speed` until the first arm finishes, then `speed_after` (if given)."""
     duration = max(run.duration for run in runs)
-    for step in range(math.ceil(duration * FPS / speed) + 1):
-        t = min(step * speed / FPS, duration)
+    switch = min(run.duration for run in runs) if speed_after and len(runs) > 1 else duration
+    t = 0.0
+    while t < duration:
+        current = speed if t < switch else speed_after
+        yield t, current
+        t += current / FPS
+    yield duration, speed_after or speed
+
+
+def wallclock(runs, videos, users, speed, grid, speed_after=None):
+    for t, current in wallclock_times(runs, speed, speed_after):
+        speed_now = current
         canvas = Image.new("RGB", SIZE, BG)
         draw = ImageDraw.Draw(canvas)
         for i, run in enumerate(runs):
@@ -285,7 +303,7 @@ def wallclock(runs, videos, users, speed, grid):
                 else:
                     x, y = i * 832, 80
                     header(draw, x, run.arm, f"User {user}    /    {chunk}")
-                    label(draw, x + 810, 60, clock(min(t, run.duration), speed), 22, WHITE, "rm")
+                    label(draw, x + 810, 60, clock(min(t, run.duration), speed_now), 22, WHITE, "rm")
                 if f >= 0:
                     canvas.paste(videos[run.arm, user](f), (x, y))
                 else:
@@ -297,9 +315,10 @@ def wallclock(runs, videos, users, speed, grid):
                     draw.rounded_rectangle((x + 12, bottom - size - 16, x + 36 + w, bottom), 7, BG)
                     label(draw, x + 24, bottom - size / 2 - 8, status, size, color)
         if grid:
-            panel(draw, runs[0], t, speed)
+            panel(draw, runs[0], t, speed_now)
         else:
-            label(draw, 832, 584, f"Wall clock    /    {clock(t, speed)}", 20, MUTED, "mm")
+            note = "" if speed_now == speed else "    (sped up after the left run finished)"
+            label(draw, 832, 584, f"Wall clock    /    {clock(t, speed_now)}{note}", 20, MUTED, "mm")
         yield canvas
 
 
@@ -324,7 +343,7 @@ def open_video(stack, path, grid):
     return frame_at
 
 
-def render(path, kind, runs, users, speed):
+def render(path, kind, runs, users, speed, speed_after=None):
     grid = kind == "grid"
     paths = {(run.arm, u): run.root / u / "video.mp4" for run in runs for u in users}
     missing = [str(p) for p in paths.values() if not p.is_file()]
@@ -343,7 +362,7 @@ def render(path, kind, runs, users, speed):
             frames = (
                 consistency(runs, videos, users[0])
                 if kind == "consistency"
-                else wallclock(runs, videos, users, speed, grid)
+                else wallclock(runs, videos, users, speed, grid, speed_after)
             )
             with imageio.get_writer(
                 str(tmp), fps=FPS, codec="libx264", quality=8, output_params=["-preset", "veryfast"]
@@ -366,6 +385,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--user", default="A")
     parser.add_argument("--speed", type=float, default=8)
+    parser.add_argument("--speed-after", type=float, help="wall-clock speed after the faster arm finishes")
     parser.add_argument("--only", choices=("consistency", "wallclock", "grid", "waits"))
     args = parser.parse_args()
     if not math.isfinite(args.speed) or args.speed <= 0:
@@ -391,7 +411,7 @@ def main():
         else:
             for kind, name in (("consistency", f"{args.user}-consistency"), ("wallclock", f"wallclock-{args.user}")):
                 if args.only in (None, kind):
-                    render(args.out / f"{name}.mp4", kind, runs, [args.user], args.speed)
+                    render(args.out / f"{name}.mp4", kind, runs, [args.user], args.speed, args.speed_after)
     if args.only in (None, "grid"):
         for run in runs:
             users = list(run.users)[:7]

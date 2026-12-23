@@ -93,7 +93,8 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     reports = {arm: json.loads((d / "report.json").read_text()) for arm, d in runs.items() if (d / "report.json").exists()}
     users = reports["umbp"]["inputs"]["users"]
-    scenes = {u["id"]: f"{Path(u['image']).parent.name} s{u['seed']}" for u in users}
+    name = lambda u: Path(u["image"]).stem if Path(u["image"]).parent.name == "scenes" else Path(u["image"]).parent.name  # noqa: E731
+    scenes = {u["id"]: f"{name(u)} s{u['seed']}" for u in users}
     result = {"summary": {arm: r.get("summary") for arm, r in reports.items()}, "users": {}}
     vids = {arm: {} for arm in reports}
     for u in users:
