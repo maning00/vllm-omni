@@ -45,11 +45,12 @@ def main() -> None:
            "across 40 layers.", fill=MUTED, font=font(19))
     box(d, (40, 150, 600, 520), BLUE_L, "GPU (HBM): the active user",
         ["18-frame attention window:",
-         "  9 start + 3 retrieved + 3 recent + 3 current",
+         "  9 start + 6 recent + 3 current; on the way back",
+         "  3 retrieved replace the 3 oldest recent ones",
          "window kept between chunks:",
          "  5 chunks = 17.85 GiB",
          "staging buffer: 1 chunk = 3.57 GiB",
-         "resident sessions with WorldKV: 1"], outline=BLUE)
+         "resident sessions: 1 (same without the store)"], outline=BLUE)
     box(d, (1000, 150, 1560, 400), GREY_L, "UMBP: long-term memory",
         ["per user: each new chunk, FIFO of 20",
          "  chunks (about 71 GiB)",
@@ -63,10 +64,10 @@ def main() -> None:
     arrow(d, (1000, 320), (600, 320), "retrieve 1 chunk by pose (~0.07 s est.)", above=False)
     arrow(d, (600, 450), (1000, 500), "evict: park window 0.37 s")
     arrow(d, (1000, 610), (600, 500), "", above=False)
-    d.text((800, 640), "user returns: restore 0.36 s", fill=TEXT, font=font(18), anchor="ma")
-    d.text((40, 720), "Without a KV store (native LingBot): an evicted user's window is dropped, so on return all of its history is "
+    d.text((800, 640), "user returns: restore 0.37 s", fill=TEXT, font=font(18), anchor="ma")
+    d.text((40, 720), "Without a KV store (same pipeline): an evicted user's window is dropped, so on return all of its history is "
            "replayed", fill=TEXT, font=font(20))
-    d.text((40, 750), "(18 chunks took 35 s in the median return), and nothing older than the window is remembered, so "
+    d.text((40, 750), "(18 chunks took 27 s in the median return), and nothing older than the window is remembered, so "
            "revisiting an earlier", fill=TEXT, font=font(20))
     d.text((40, 780), "place draws a different scene.", fill=TEXT, font=font(20))
     d.text((40, 830), "Full history would grow by about 286 GiB per minute of video per user; this demo keeps a fixed "
