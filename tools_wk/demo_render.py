@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 
 FPS = 16
+HOLD = 5  # seconds on the last picture
 CHUNKS = 34
 FRAMES = 9 + 12 * (CHUNKS - 1)
 SIZE = (1664, 720)
@@ -74,6 +75,7 @@ class Timeline:
         self.ends = []
         self.states = []
         self.finished = {}
+        self.last_replay = {}
         self.events = report["events"]
         self.build(report["events"])
 
@@ -97,6 +99,8 @@ class Timeline:
             raw += reset
             until(t + reset, "Preparing to replay old chunks")
             first, count = turn["first"], turn["replayed"]
+            if count:
+                self.last_replay[user] = start
             for i in range(count + turn["new"]):
                 e = events[pos]
                 pos += 1
@@ -190,40 +194,11 @@ def label(draw, x, y, text, size, color=WHITE, anchor="lm", width=None):
     draw.text((x, y), text, font=face(size), fill=color, anchor=anchor)
 
 
-def credits(runs, user):
-    sources = {}
-    examples = False
-    for run in runs:
-        script = run.users[user]
-        path = Path(script.get("source_image") or script["image"])
-        if str(path).startswith(("/data/repo/examples/", "/data/wk_scenes/04/")):
-            examples = True
-        else:
-            sources[path.stem] = None
-    if sources:
-        catalog = json.loads(Path("/demo/scenes/sources.json").read_text())
-        sources = {key: catalog[key] for key in sources}
-    image = Image.new("RGB", SIZE, BG)
-    draw = ImageDraw.Draw(image)
-    label(draw, 54, 54, "Scene credits", 34, MINT)
-    n = len(runs[0].users)
-    left, right = (run.summary["resident_capacity"] for run in runs)
-    resident = str(left) if left == right else f"{TITLES['umbp']} {left}, {TITLES['nostore']} {right}"
-    label(draw, 54, 110, f"LingBot-World 14B, 480p, one MI355X GPU   /   {n} users   /   Resident sessions {resident}",
-          24, width=1556)
-    y = 176
-    if examples:
-        label(draw, 54, y, "LingBot-World examples", 24)
-        y += 54
-    for key, src in sources.items():
-        label(draw, 54, y, f"{key.title()}   /   {src['artist']}   /   {src['license']}", 24)
-        label(draw, 54, y + 32, src["page"], 20, MUTED, width=1556)
-        y += 78
-    if sources:
-        label(draw, 54, 528, "Scene photos adapted into generated video with LingBot-World.", 20, MINT)
-        licenses = sorted({src["license"].split()[-1] for src in sources.values() if "BY-SA" in src["license"]})
-        label(draw, 54, 565, "     ".join(f"https://creativecommons.org/licenses/by-sa/{v}/" for v in licenses), 19)
-    return image
+def photo_credit(script):
+    """Attribution line for the Wikimedia Commons photos (CC BY-SA); empty for LingBot-World's own examples."""
+    path = Path(script.get("source_image") or script["image"])
+    src = json.loads(Path("/demo/scenes/sources.json").read_text()).get(path.stem) if path.parent.name == "scenes" else None
+    return f"    /    Start photo: {src['artist']}, {src['license']}, Wikimedia Commons, adapted" if src else ""
 
 
 def header(draw, x, arm, line, highlight=False):
@@ -235,6 +210,7 @@ def header(draw, x, arm, line, highlight=False):
 def consistency(runs, videos, user):
     identical = leading_identical_chunks(runs[0].events, runs[1].events, user)
     refs = {}
+    note = "Frames aligned by generation progress, not wall-clock time" + photo_credit(runs[0].users[user])
     for f in range(FRAMES):
         canvas = Image.new("RGB", SIZE, BG)
         draw = ImageDraw.Draw(canvas)
@@ -256,7 +232,7 @@ def consistency(runs, videos, user):
             label(draw, 416, 620, "Reads the KV of this view back from UMBP", 26, WHITE, "mm", width=792)
             label(draw, 1248, 620, "This view has left the GPU window; nothing to read back",
                   26, WHITE, "mm", width=792)
-        label(draw, 832, 686, "Frames aligned by generation progress, not wall-clock time", 19, MUTED, "mm")
+        label(draw, 832, 686, note, 19, MUTED, "mm", width=1600)
         yield canvas
 
 
@@ -265,21 +241,23 @@ def clock(t, speed):
     return f"{int(minutes):02d}:{seconds:04.1f}   /   {speed:g}×"
 
 
-def wallclock_times(runs, speed, speed_after):
-    """Wall-clock sample times: `speed` until the first arm finishes, then `speed_after` (if given)."""
-    duration = max(run.duration for run in runs)
+def wallclock_times(runs, user, speed, speed_after):
+    """Wall-clock sample times: `speed` until the first arm finishes, then `speed_after` (if given) until the user's
+    last return in the slower arm, which plays at `speed` again."""
+    slower = max(runs, key=lambda run: run.duration)
+    duration = slower.duration
     switch = min(run.duration for run in runs) if speed_after else duration
     t = 0.0
     while t < duration:
-        current = speed if t < switch else speed_after
+        current = speed if t < switch or t >= slower.last_replay[user] else speed_after
         yield t, current
         t += current / FPS
-    yield duration, speed_after or speed
+    yield duration, speed
 
 
 def wallclock(runs, videos, user, speed, speed_after=None):
     previous = {run.arm: -1 for run in runs}
-    for t, current in wallclock_times(runs, speed, speed_after):
+    for t, current in wallclock_times(runs, user, speed, speed_after):
         canvas = Image.new("RGB", SIZE, BG)
         draw = ImageDraw.Draw(canvas)
         for x, run in zip((0, 832), runs):
@@ -344,7 +322,6 @@ def render(path, kind, runs, user, speed, speed_after=None):
     print(f"Rendering {path}", flush=True)
     tmp = path.with_suffix(".part.mp4")
     try:
-        card = credits(runs, user)
         with ExitStack() as stack:
             videos = {key: open_video(stack, p) for key, p in paths.items()}
             frames = (
@@ -357,8 +334,8 @@ def render(path, kind, runs, user, speed, speed_after=None):
             ) as writer:
                 for canvas in frames:
                     writer.append_data(np.asarray(canvas))
-                for _ in range(3 * FPS):
-                    writer.append_data(np.asarray(card))
+                for _ in range(HOLD * FPS):
+                    writer.append_data(np.asarray(canvas))
         tmp.replace(path)
     except (OSError, IndexError, KeyError, ValueError, RuntimeError) as exc:
         print(f"Skipping {path.name}: {exc}", file=sys.stderr)
