@@ -194,10 +194,14 @@ def label(draw, x, y, text, size, color=WHITE, anchor="lm", width=None):
     draw.text((x, y), text, font=face(size), fill=color, anchor=anchor)
 
 
-def photo_credit(script):
-    """Attribution line for the Wikimedia Commons photos (CC BY-SA); empty for LingBot-World's own examples."""
+def photo_source(script):
+    """Wikimedia Commons entry (CC BY-SA, needs attribution), or None for LingBot-World's own examples."""
     path = Path(script.get("source_image") or script["image"])
-    src = json.loads(Path("/demo/scenes/sources.json").read_text()).get(path.stem) if path.parent.name == "scenes" else None
+    return json.loads(Path("/demo/scenes/sources.json").read_text())[path.stem] if path.parent.name == "scenes" else None
+
+
+def photo_credit(script):
+    src = photo_source(script)
     return f"    /    Start photo: {src['artist']}, {src['license']}, Wikimedia Commons, adapted" if src else ""
 
 
@@ -290,14 +294,70 @@ def wallclock(runs, videos, user, speed, speed_after=None):
         yield canvas
 
 
-def open_video(stack, path):
+SHORT = {"Waiting": "Waiting", "User": "Away", "Generating": "Generating", "Saving": "Generating",
+         "Moving": "Restoring KV", "Restoring": "Restoring KV", "Preparing": "Replaying"}
+
+
+def everyone(runs, videos, speed, speed_after):
+    """All users at the same wall-clock time: one row per arm, one column per user."""
+    users = list(runs[0].users)
+    previous = {}
+    replay_ends = {run.arm: [end for end, state in zip(run.ends, run.states) if state.replay] for run in runs}
+    photos = [f"{u} {src['artist']} ({src['license']})" for u in users if (src := photo_source(runs[0].users[u]))]
+    credit = f"Start photos: {', '.join(photos)}, Wikimedia Commons, adapted"
+    for t, current in wallclock_times(runs, "A", speed, speed_after):
+        canvas = Image.new("RGB", (1920, 672), BG)
+        draw = ImageDraw.Draw(canvas)
+        for top, run in zip((0, 306), runs):
+            new = 0
+            for i, user in enumerate(users):
+                x, y = 10 + i * 272, top + 82
+                f, live, status, replay = run.playback(user, t, previous.get((run.arm, user), -1))
+                previous[run.arm, user] = f
+                done = chunk_of(f) + 1 if f >= 0 else 0
+                new += done
+                if f < 0:
+                    draw.rectangle((x, y, x + 263, y + 151), PANEL)
+                else:
+                    frame = videos[run.arm, user](f)
+                    canvas.paste(frame if live else ImageEnhance.Brightness(frame).enhance(0.45), (x, y))
+                words = status.split()
+                if words[0] == "Finished":
+                    short, color = f"Done {words[-1]}", MINT
+                elif words[0] == "Replaying":
+                    short, color = f"Replaying {words[3]} / {words[5].rstrip(',')}", AMBER
+                else:
+                    short = SHORT[words[0]]
+                    color = {"Generating": WHITE, "Restoring KV": WHITE, "Replaying": AMBER}.get(short, MUTED)
+                if color in (WHITE, AMBER):  # the user the GPU is working for
+                    draw.rectangle((x - 3, y - 3, x + 266, y + 154), outline=AMBER if color == AMBER else BLUE, width=3)
+                label(draw, x, y - 16, f"User {user}", 18, WHITE)
+                label(draw, x, y + 171, short, 19, color)
+                label(draw, x + 263, y + 171, f"{done} / {CHUNKS}", 16, MUTED, "rm")
+                draw.rectangle((x, y + 186, x + 263, y + 194), PANEL)
+                if done:
+                    draw.rectangle((x, y + 186, x + 263 * done / CHUNKS, y + 194), BLUE)
+                if replay:
+                    draw.rectangle((x, y + 186, x + 263 * replay / CHUNKS, y + 194), AMBER)
+            draw.rectangle((0, top, 1919, top + 3), ACCENT[run.arm])
+            label(draw, 12, top + 30, TITLES[run.arm], 26, ACCENT[run.arm])
+            replayed = bisect_right(replay_ends[run.arm], t)
+            label(draw, 1906, top + 30, f"New chunks {new} / {len(users) * CHUNKS}    /    Replayed old chunks {replayed:,}",
+                  22, WHITE, "rm")
+        note = "" if current == speed else "    (sped up)"
+        label(draw, 960, 628, f"7 users share one GPU    /    Wall clock {clock(t, current)}{note}", 22, WHITE, "mm")
+        label(draw, 960, 656, credit, 14, MUTED, "mm")
+        yield canvas
+
+
+def open_video(stack, path, size=(832, 480)):
     import imageio.v2 as imageio
 
     reader = stack.enter_context(
         imageio.get_reader(
             str(path),
             "ffmpeg",
-            size=(832, 480),
+            size=size,
             input_params=["-threads", "2"],
             output_params=["-threads", "1"],
         )
@@ -311,7 +371,10 @@ def open_video(stack, path):
 
 
 def render(path, kind, runs, user, speed, speed_after=None):
-    paths = {run.arm: run.root / user / "video.mp4" for run in runs}
+    if kind == "everyone":
+        paths = {(run.arm, u): run.root / u / "video.mp4" for run in runs for u in run.users}
+    else:
+        paths = {run.arm: run.root / user / "video.mp4" for run in runs}
     missing = [str(p) for p in paths.values() if not p.is_file()]
     if missing:
         print(f"Skipping {path.name}, missing {', '.join(missing)}")
@@ -323,12 +386,14 @@ def render(path, kind, runs, user, speed, speed_after=None):
     tmp = path.with_suffix(".part.mp4")
     try:
         with ExitStack() as stack:
-            videos = {key: open_video(stack, p) for key, p in paths.items()}
-            frames = (
-                consistency(runs, videos, user)
-                if kind == "consistency"
-                else wallclock(runs, videos, user, speed, speed_after)
-            )
+            size = (264, 152) if kind == "everyone" else (832, 480)
+            videos = {key: open_video(stack, p, size) for key, p in paths.items()}
+            if kind == "consistency":
+                frames = consistency(runs, videos, user)
+            elif kind == "wallclock":
+                frames = wallclock(runs, videos, user, speed, speed_after)
+            else:
+                frames = everyone(runs, videos, speed, speed_after)
             with imageio.get_writer(
                 str(tmp), fps=FPS, codec="libx264", quality=8, output_params=["-preset", "veryfast"]
             ) as writer:
@@ -351,7 +416,7 @@ def main():
     parser.add_argument("--user", default="A")
     parser.add_argument("--speed", type=float, default=8)
     parser.add_argument("--speed-after", type=float, help="wall-clock speed after the faster arm finishes")
-    parser.add_argument("--only", choices=("consistency", "wallclock", "waits"))
+    parser.add_argument("--only", choices=("consistency", "wallclock", "everyone", "waits"))
     args = parser.parse_args()
     if not math.isfinite(args.speed) or args.speed <= 0:
         parser.error("--speed must be finite and positive")
@@ -370,11 +435,15 @@ def main():
         path = args.out / "waits.json"
         path.write_text(json.dumps(waits, indent=2) + "\n")
         print(f"Wrote {path}")
-    if args.only in (None, "consistency", "wallclock"):
+    if args.only != "waits":
         if len(runs) < 2 or any(args.user not in run.users for run in runs):
             print(f"Skipping comparison, need both runs for user {args.user}")
         else:
-            for kind, name in (("consistency", f"{args.user}-consistency"), ("wallclock", f"wallclock-{args.user}")):
+            for kind, name in (
+                ("consistency", f"{args.user}-consistency"),
+                ("wallclock", f"wallclock-{args.user}"),
+                ("everyone", "wallclock-7-users"),
+            ):
                 if args.only in (None, kind):
                     render(args.out / f"{name}.mp4", kind, runs, args.user, args.speed, args.speed_after)
 
