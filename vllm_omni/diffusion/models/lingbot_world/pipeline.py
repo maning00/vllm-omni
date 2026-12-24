@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import math
 import os
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -793,6 +794,8 @@ class LingBotWorldCausalDMDPipeline(
         # normal inference. Weight or adapter mutation must advance this token.
         self._conditioning_projection_revision = 0
         self._ar_sessions: dict[str, _LingBotARSessionState] = {}
+        # Demo only: per session, the clean latents and small inputs that can rebuild its KV. Survives eviction.
+        self._demo_latent_log: dict[str, list[dict[str, Any]]] = {}
         # Text encodes keyed by what they depend on; see encode_prompt.
         self._prompt_embeds_cache: OrderedDict[tuple[str, int, torch.dtype], torch.Tensor] = OrderedDict()
         # One temporal decoder cache per stepwise session, keyed the way the
@@ -1624,6 +1627,58 @@ class LingBotWorldCausalDMDPipeline(
             camera_frame_poses=camera_frame_poses,
         )
 
+    def _demo_rebuild_kv(
+        self,
+        tick: ARDiffusionTickRequest,
+        mode: str,
+        prompt_embeds: torch.Tensor,
+        cross_attention: list[LingBotAttentionCache],
+    ) -> dict[str, Any]:
+        """Demo control: rebuild an evicted session's window KV from saved clean latents, without denoising.
+
+        ``full`` replays the commit forward of every past block in order, which reproduces the original KV.
+        ``window`` commits only the blocks the next block still attends to. Its recent blocks then miss the
+        context they were first committed with, so their KV is an approximation.
+        """
+        config = self._worldkv_config
+        if config is None or config.retrieval_frames or mode not in ("full", "window"):
+            raise ValueError("The latent rebuild supports mode full or window, on WorldKV without retrieval.")
+        torch.cuda.synchronize()
+        started = time.perf_counter()
+        block_frames = int(self.transformer.config.num_frames_per_block)
+        log = self._demo_latent_log[tick.session_id][: tick.chunk_index]
+        blocks = list(range(len(log)))
+        if mode == "window":
+            sink = config.sink_frames // block_frames
+            recent = (config.window_frames - config.sink_frames) // block_frames - 1  # One block is the current one.
+            blocks = [i for i in blocks if i < sink or i >= len(log) - recent]
+        ar = self._ar_block_context(cross_attention)
+        assert ar is not None
+        for index in blocks:
+            if index:
+                # Skipped blocks leave a gap: keep each block at its original temporal position.
+                ar.state._worldkv_memories[ar.branch].next_frame = index * block_frames
+            entry = log[index]
+            self._dmd_blocks.commit_block_kv(
+                latents=entry["latents"].to(self.device),
+                condition=entry["condition"].to(self.device),
+                camera=entry["camera"].to(self.device),
+                prompt_embeds=prompt_embeds,
+                cache=None,
+                ar=ar,
+                start_frame=index * block_frames,
+            )
+        torch.cuda.synchronize()
+        return {
+            "mode": mode,
+            "blocks": blocks,
+            "seconds": time.perf_counter() - started,
+            "latent_bytes": sum(entry["latents"].nbytes for entry in log),
+            "condition_bytes": sum(entry["condition"].nbytes for entry in log),
+            "camera_bytes": sum(entry["camera"].nbytes for entry in log),
+            "model_bytes": log[-1]["model_bytes"],
+        }
+
     def _session_text_caches(
         self,
         prompt_embeds: torch.Tensor,
@@ -1765,6 +1820,12 @@ class LingBotWorldCausalDMDPipeline(
                     "fixed cache geometry "
                     f"{self._ar_height}x{self._ar_width}."
                 )
+            rebuild = (req.sampling_params.extra_args or {}).get("worldkv_demo_rebuild")
+            if rebuild:
+                if tick.session_id in self._ar_sessions:
+                    raise ValueError("A latent rebuild requires an evicted session.")
+                saved = self._demo_latent_log[tick.session_id][tick.chunk_index - 1]
+                self.restore_ar_diffusion_session(tick.session_id, saved["model"])
             session_state = self._ar_sessions.setdefault(
                 tick.session_id,
                 _LingBotARSessionState(),
@@ -1841,6 +1902,9 @@ class LingBotWorldCausalDMDPipeline(
                 prompt=inputs.prompt,
                 max_sequence_length=inputs.max_sequence_length,
                 session_state=session_state,
+            )
+            rebuild_stats = (
+                self._demo_rebuild_kv(tick, rebuild, prompt_embeds, ar_cross_attention) if rebuild else None
             )
         retrieval_poses = None
         use_chunk_pose_score = False
@@ -1919,6 +1983,20 @@ class LingBotWorldCausalDMDPipeline(
             if camera_pitch is not None:
                 session_state.camera_pitch = camera_pitch
             session_state.next_chunk_index += 1
+            if (req.sampling_params.extra_args or {}).get("worldkv_demo_log"):
+                parked = self.park_ar_diffusion_session(tick.session_id)
+                assert parked is not None
+                log = self._demo_latent_log.setdefault(tick.session_id, [])
+                del log[tick.chunk_index :]
+                log.append(
+                    {
+                        "latents": generated_latents.cpu(),
+                        "condition": condition.cpu(),
+                        "camera": camera.cpu(),
+                        "model": parked[0],
+                        "model_bytes": parked[1],
+                    }
+                )
 
         # Phase 4: either expose model-space latents or invert the checkpoint's
         # latent normalization and decode to pixel-space video.
@@ -1927,6 +2005,8 @@ class LingBotWorldCausalDMDPipeline(
                 "payload": {"latents": generated_latents},
                 "metadata": {"ar_diffusion": ARDiffusionChunkMetadata.from_tick(tick).to_dict()},
             }
+            if rebuild_stats is not None:
+                output["metadata"]["worldkv_demo_rebuild"] = rebuild_stats
         elif inputs.output_type == "latent":
             output = generated_latents
         else:

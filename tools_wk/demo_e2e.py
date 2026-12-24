@@ -109,6 +109,7 @@ class User:
             output_type="latent",
             extra_args={"flow_shift": 5.0, "worldkv_demo_stats": True},
         )
+        self.extra_args = sampling.extra_args  # Read again for every tick.
         consumer = ARDiffusionOmniTickConsumer(
             engine,
             prompt_provider=lambda tick: {"prompt": tick.prompt, "multi_modal_data": {"image": script["image"]}},
@@ -144,7 +145,10 @@ class User:
         result = await self.session.next_chunk()
         latent = result.images[0]
         end = time.perf_counter()
-        stats = result.multimodal_output["metadata"]["worldkv_demo"]
+        metadata = result.multimodal_output["metadata"]
+        stats = dict(metadata["worldkv_demo"])
+        if "worldkv_demo_rebuild" in metadata:
+            stats["rebuild"] = metadata["worldkv_demo_rebuild"]
         return latent, end, {"event_id": event.event_id, "seconds": end - start, **stats}
 
 
